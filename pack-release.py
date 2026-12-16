@@ -1,0 +1,83 @@
+# -*- coding: utf-8 -*-
+"""
+打发布/换机包。
+
+默认打面向普通用户的精简交付包（排除 tests/、bench/ 与根目录开发测试脚本）；
+传入 --full 时打包完整源码（不含 node_modules、backup、release、.git）。
+
+用法：
+  python pack-release.py          # 精简交付包 -> release/wps-sheet-agent-<日期>.zip
+  python pack-release.py --full   # 完整开发包 -> release/wps-sheet-agent-<日期>-full.zip
+"""
+import argparse
+import os
+import zipfile
+from datetime import datetime
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+NAME = "wps-sheet-agent"
+
+BASE_EXCLUDE_DIRS = {"node_modules", ".pre-slim", "backup", ".git", "release", "__pycache__"}
+DEV_EXCLUDE_DIRS = {"tests", "bench", ".vscode", ".idea"}
+DEV_ROOT_FILES = {"e2e.mjs", "real.mjs", "battery.mjs", "harness.mjs", "harness-local.mjs", "harness-payroll.mjs"}
+EXCLUDE_GLOBS = ("*.pyc", ".DS_Store", "Thumbs.db")
+EXCLUDE_PATHS = {"tests/runs/raw"}
+
+
+def skip(rel: Path, full: bool) -> bool:
+    parts = rel.parts
+    ex_dirs = BASE_EXCLUDE_DIRS if full else (BASE_EXCLUDE_DIRS | DEV_EXCLUDE_DIRS)
+    if any(p in ex_dirs for p in parts):
+        return True
+    if not full and len(parts) == 1 and parts[0] in DEV_ROOT_FILES:
+        return True
+    if "/".join(parts).startswith(tuple(EXCLUDE_PATHS)):
+        return True
+    if rel.name in EXCLUDE_GLOBS or rel.suffix in (".pyc", ".log"):
+        return True
+    return False
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Pack WPS Sheet Agent release archive")
+    parser.add_argument("--full", action="store_true", help="Include dev tests and benchmarks")
+    args = parser.parse_args()
+
+    stamp = datetime.now().strftime("%Y%m%d")
+    out_dir = ROOT / "release"
+    out_dir.mkdir(exist_ok=True)
+    suffix = "-full" if args.full else ""
+    out = out_dir / f"{NAME}-{stamp}{suffix}.zip"
+
+    files = []
+    ex_dirs = BASE_EXCLUDE_DIRS if args.full else (BASE_EXCLUDE_DIRS | DEV_EXCLUDE_DIRS)
+    for dirpath, dirnames, filenames in os.walk(ROOT):
+        dirnames[:] = [d for d in dirnames if d not in ex_dirs]
+        for fn in filenames:
+            p = Path(dirpath) / fn
+            rel = p.relative_to(ROOT)
+            if skip(rel, args.full):
+                continue
+            files.append((p, rel))
+
+    # 换机说明放在最前面，解压后一眼能看到
+    files.sort(key=lambda x: (0 if x[1].name == "换机说明.md" else 1, str(x[1])))
+
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+        for p, rel in files:
+            z.write(p, f"{NAME}/{rel.as_posix()}")
+
+    total = sum(p.stat().st_size for p, _ in files)
+    print(f"打包完成：{out}")
+    print(f"  {len(files)} 个文件，原始 {total / 1024 / 1024:.1f} MB → 压缩后 {out.stat().st_size / 1024 / 1024:.1f} MB")
+
+    # 目录分布，方便核对有没有漏
+    from collections import Counter
+    c = Counter(rel.parts[0] if len(rel.parts) > 1 else "(根目录)" for _, rel in files)
+    for k, v in c.most_common():
+        print(f"    {k:18} {v:4} 个")
+
+
+if __name__ == "__main__":
+    main()

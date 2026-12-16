@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>WPS 表格 Agent</title>
+    <script type="text/javascript" src="./main.js"></script>
+    <!-- 自定义函数需以 module 方式引入，由 wpsjs 的 functionsScanner 插件注入注册代码 -->
+    <script type="module" src="./src/functions.js"></script>
+    <style>
+        body {
+            margin: 0;
+            padding: 24px;
+            font: 14px/1.7 "Microsoft YaHei", "PingFang SC", sans-serif;
+            color: #1f2329;
+            background: #fff;
+        }
+        .card {
+            max-width: 420px;
+            margin: 40px auto;
+            padding: 22px;
+            border: 1px solid #e6e8eb;
+            border-radius: 10px;
+        }
+        h1 { font-size: 16px; margin: 0 0 10px; }
+        p { margin: 8px 0; color: #646a73; }
+        code {
+            font-family: Consolas, "Cascadia Mono", monospace;
+            background: #f4f5f7;
+            padding: 2px 6px;
+            border-radius: 4px;
+            font-size: 13px;
+        }
+        .warn {
+            border-left: 3px solid #d48806;
+            padding-left: 10px;
+            color: #b06000;
+        }
+        .ok { color: #2ea043; }
+    </style>
+</head>
+<body>
+    <div class="card">
+        <h1>WPS 表格 Agent</h1>
+        <div id="status">正在检查本地服务…</div>
+        <p>在 WPS 功能区的「表格 Agent」页签里点「打开 Agent 面板」即可使用。</p>
+    </div>
+
+    <script>
+        // 加载项首页仅用于状态提示；真正的交互在任务窗格中
+        fetch('./health')
+            .then(function (r) { return r.json() })
+            .then(function (d) {
+                document.getElementById('status').innerHTML =
+                    d.ok
+                        ? '<span class="ok">本地服务已就绪</span>（已连接加载项 ' + d.clients + ' 个）'
+                        : '本地服务响应异常'
+            })
+            .catch(function () {
+                document.getElementById('status').innerHTML =
+                    '<div class="warn">本地服务未启动，页面无法加载。<br>' +
+                    '请在插件目录执行 <code>npm run server</code> 后重新打开 WPS。</div>'
+            })
+    </script>
+</body>
+</html>

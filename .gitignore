@@ -1,0 +1,23 @@
+# Dependencies & build output
+node_modules/
+dist/
+release/
+
+# Local runtime state & logs
+sessions/
+checkpoints/
+backup/
+.pre-slim/
+*.log
+.env
+.env.*
+agent-config.json
+config.local.json
+
+# Python / OS / IDE
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

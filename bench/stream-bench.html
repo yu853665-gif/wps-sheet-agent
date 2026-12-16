@@ -1,0 +1,191 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>流式正文渲染基准</title>
+<style>
+    body { font: 13px/1.6 -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; margin: 18px; color: #222; }
+    h1 { font-size: 16px; margin: 0 0 6px; }
+    p.hint { color: #666; margin: 0 0 14px; }
+    .grid { display: flex; gap: 14px; }
+    .col { flex: 1 1 0; min-width: 0; }
+    .col h2 { font-size: 13px; margin: 0 0 6px; display: flex; justify-content: space-between; }
+    .chat {
+        height: 360px; overflow-y: auto; padding: 10px;
+        border: 1px solid #ddd; border-radius: 8px; background: #fafafa;
+        display: flex; flex-direction: column; gap: 8px;
+    }
+    .bubble {
+        max-width: 92%; padding: 8px 11px; border-radius: 8px;
+        background: #fff; border: 1px solid #e3e3e3;
+        font-size: 13px; word-break: break-word; white-space: pre-wrap;
+    }
+    .stat { margin-top: 10px; font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
+    .stat b { color: #b3261e; }
+    button { font: inherit; padding: 6px 14px; border-radius: 6px; border: 1px solid #ccc; background: #fff; cursor: pointer; }
+    button:disabled { opacity: .5; cursor: default; }
+</style>
+</head>
+<body>
+<h1>流式正文渲染基准</h1>
+<p class="hint">
+    两边写入完全相同的 12000 字、拆成相同数量的增量。旧写法每个增量都重建文本节点 + 序列化 innerHTML + 强制布局；
+    新写法把增量攒进缓冲，每帧只 appendData 一次、滚动一次。测量是同步计时，不依赖 rAF（后台标签不触发帧）。
+</p>
+<div>
+    <button id="run">开始测量</button>
+    <span id="phase" class="hint" style="margin-left:10px"></span>
+</div>
+<div class="grid" style="margin-top:14px">
+    <div class="col">
+        <h2>旧写法 <span class="hint">textContent += / innerHTML / 每增量滚动</span></h2>
+        <div class="chat" id="chatOld"><div class="bubble" id="bOld"></div></div>
+        <div class="stat" id="statOld">—</div>
+    </div>
+    <div class="col">
+        <h2>新写法 <span class="hint">appendData / 存档节流 / 每帧滚动一次</span></h2>
+        <div class="chat" id="chatNew"><div class="bubble" id="bNew"></div></div>
+        <div class="stat" id="statNew">—</div>
+    </div>
+</div>
+<div class="stat" id="foldStat" style="margin-top:16px">—</div>
+<script>
+const TOTAL = 12000;   // 总字数
+const FRAME = 4;       // 每帧 4 个增量（约等于 100ms 一帧、40 字/增量）
+const CHUNK = 60;      // 每个增量的字数
+const FRAMES = TOTAL / FRAME / CHUNK;   // 50 帧
+
+function makeText(n, seed) {
+    const pool = '表格数据统计聚合分组排序筛选公式校验回归测试面板渲染性能';
+    let s = '';
+    for (let i = 0; i < n; i++) s += pool[(i * 7 + seed) % pool.length];
+    return s;
+}
+
+const CHUNKS = Array.from({ length: FRAME }, (_, i) => makeText(CHUNK, i));
+
+/** 同步跑完一整轮，返回总耗时。 */
+function runOldSync() {
+    const bubble = document.getElementById('bOld');
+    const chat = document.getElementById('chatOld');
+    bubble.textContent = '';
+    let saved = '';
+    const t0 = performance.now();
+    for (let f = 0; f < FRAMES; f++) {
+        for (const chunk of CHUNKS) {
+            bubble.textContent += chunk;          // O(n²)：每次重建整个文本节点
+            saved = bubble.innerHTML;             // 每次把整棵树序列化（存档的等价开销）
+            chat.scrollTop = chat.scrollHeight;   // 每次强制布局
+        }
+    }
+    const ms = performance.now() - t0;
+    return { ms, chars: bubble.textContent.length, saved: saved.length };
+}
+
+function runNewSync() {
+    const bubble = document.getElementById('bNew');
+    const chat = document.getElementById('chatNew');
+    bubble.textContent = '';
+    const node = document.createTextNode('');
+    bubble.appendChild(node);
+    let buf = '';
+    let saved = '';
+    const t0 = performance.now();
+    for (let f = 0; f < FRAMES; f++) {
+        for (const chunk of CHUNKS) buf += chunk;  // 增量只进缓冲，不碰 DOM
+        node.appendData(buf);
+        buf = '';
+        saved = node.length ? String(node.length) : '';   // 存档只记长度（真正实现有 200ms 节流）
+        chat.scrollTop = chat.scrollHeight;               // 一帧一次
+    }
+    const ms = performance.now() - t0;
+    return { ms, chars: node.length, saved: saved.length };
+}
+
+/**
+ * 折叠状态下，长思考块还留在 DOM 里值不值得。
+ *
+ * 长任务十几轮、每轮几万字，如果都留在 DOM：哪怕 details 是关闭的，
+ * 这些节点仍要参与选择、查找与滚动计算。这里用「反复滚动」把代价量出来。
+ */
+function foldBench() {
+    const host = document.createElement('div');
+    host.style.cssText = 'height:300px;overflow-y:auto;border:1px solid #ddd;padding:8px';
+    document.body.appendChild(host);
+    const payload = makeText(40000, 3);
+
+    const fill = (lazy) => {
+        host.innerHTML = '';
+        for (let i = 0; i < 12; i++) {
+            const d = document.createElement('details');
+            const s = document.createElement('summary');
+            s.textContent = `思考 · 第 ${i + 1} 轮 · 40000 字`;
+            const b = document.createElement('div');
+            b.style.whiteSpace = 'pre-wrap';
+            // lazy = 正文挂 JS 字符串，不建文本节点（新实现）
+            if (lazy) d._fullText = payload;
+            else b.appendChild(document.createTextNode(payload));
+            d.appendChild(s);
+            d.appendChild(b);
+            host.appendChild(d);
+        }
+    };
+
+    const measure = () => {
+        const t0 = performance.now();
+        for (let i = 0; i < 120; i++) {
+            host.scrollTop = (i % 2) ? host.scrollHeight : 0;
+        }
+        return performance.now() - t0;
+    };
+
+    fill(false);
+    const heavy = measure();
+    fill(true);
+    const lazy = measure();
+    host.remove();
+    return { heavy, lazy };
+}
+
+function fmt(s) {
+    return `总耗时 <b>${s.ms.toFixed(1)}ms</b> · ${s.chars} 字`;
+}
+
+document.getElementById('run').addEventListener('click', () => {
+    const btn = document.getElementById('run');
+    const phase = document.getElementById('phase');
+    btn.disabled = true;
+    phase.textContent = '测量中…';
+    const oldS = runOldSync();
+    const newS = runNewSync();
+    const fold = foldBench();
+    document.getElementById('statOld').innerHTML = fmt(oldS);
+    document.getElementById('statNew').innerHTML = fmt(newS);
+    document.getElementById('foldStat').innerHTML =
+        `折叠区滚动 120 次 —— 12 个 4 万字思考块留在 DOM：<b>${fold.heavy.toFixed(1)}ms</b>；` +
+        `只留摘要（正文挂 JS）：<b>${fold.lazy.toFixed(1)}ms</b>`;
+    phase.textContent = '完成';
+    btn.disabled = false;
+
+    const payload = {
+        streamOldMs: +oldS.ms.toFixed(1),
+        streamNewMs: +newS.ms.toFixed(1),
+        chars: oldS.chars,
+        frames: FRAMES,
+        foldHeavyMs: +fold.heavy.toFixed(1),
+        foldLazyMs: +fold.lazy.toFixed(1)
+    };
+    window.__bench = payload;
+    fetch('/result', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+    }).catch(() => {});
+});
+
+if (location.search.includes('auto=1')) {
+    setTimeout(() => document.getElementById('run').click(), 200);
+}
+</script>
+</body>
+</html>

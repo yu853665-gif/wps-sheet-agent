@@ -1,0 +1,47 @@
+[
+  {
+    "id": "C1",
+    "text": "成绩明细最后加一列序号，从 1 开始按行编下去",
+    "ms": 11233,
+    "nCalls": 3,
+    "failed": 0,
+    "wall": 11427,
+    "crashed": false
+  },
+  {
+    "id": "C2",
+    "text": "课表里上午那五行的时段，都写上\"上午\"",
+    "ms": 8737,
+    "nCalls": 2,
+    "failed": 0,
+    "wall": 8983,
+    "crashed": false
+  },
+  {
+    "id": "C3",
+    "text": "成绩明细的录入时间，G3 到 G8 统一填 2026-04-01",
+    "ms": 15299,
+    "nCalls": 4,
+    "failed": 0,
+    "wall": 15554,
+    "crashed": false
+  },
+  {
+    "id": "C4",
+    "text": "出勤率补一下，H5 到 H10：92%、88%、95%、90%、85%、100%",
+    "ms": 62332,
+    "nCalls": 6,
+    "failed": 0,
+    "wall": 62573,
+    "crashed": false
+  },
+  {
+    "id": "C5",
+    "text": "成绩明细的备注列，全部统一填\"已核对\"",
+    "ms": 22055,
+    "nCalls": 5,
+    "failed": 0,
+    "wall": 22313,
+    "crashed": false
+  }
+]

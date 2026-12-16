@@ -1,0 +1,13 @@
+<customUI xmlns="http://schemas.microsoft.com/office/2006/01/customui" onLoad="OnAddinLoad">
+    <ribbon startFromScratch="false">
+        <tabs>
+            <tab id="wpsSheetAgentTab" label="表格 Agent">
+                <group id="sheetAgentGroup" label="Agent">
+                    <button id="btnToggleAgent" label="打开 Agent 面板" onAction="OnAction" getEnabled="OnGetEnabled" getImage="GetImage" getVisible="OnGetVisible" visible="true" size="large"/>
+                    <button id="btnApplyFormula" label="应用公式" onAction="OnAction" getLabel="OnGetLabel" getEnabled="OnGetEnabled" getImage="GetImage" getVisible="OnGetVisible" visible="true" size="large"/>
+                    <button id="btnApiStatus" label="API 状态" onAction="OnAction" getEnabled="OnGetEnabled" getImage="GetImage" getVisible="OnGetVisible" visible="true" size="large"/>
+                </group>
+            </tab>
+        </tabs>
+    </ribbon>
+</customUI>

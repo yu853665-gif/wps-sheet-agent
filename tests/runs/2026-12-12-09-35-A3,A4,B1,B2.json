@@ -1,0 +1,38 @@
+[
+  {
+    "id": "A3",
+    "text": "成绩明细到底有多少列？右边 K 列那句话算数据吗",
+    "ms": 23341,
+    "nCalls": 5,
+    "failed": 1,
+    "wall": 23747,
+    "crashed": false
+  },
+  {
+    "id": "A4",
+    "text": "三个专业的表结构一样吗？能不能直接拼成一张总表",
+    "ms": 203293,
+    "nCalls": 15,
+    "failed": 0,
+    "wall": 203595,
+    "crashed": false
+  },
+  {
+    "id": "B1",
+    "text": "三个专业各多少人，一共多少",
+    "ms": 39956,
+    "nCalls": 9,
+    "failed": 0,
+    "wall": 40282,
+    "crashed": false
+  },
+  {
+    "id": "B2",
+    "text": "汇总写的合计 87，跟三个专业加起来对不上，差在哪",
+    "ms": 124142,
+    "nCalls": 24,
+    "failed": 0,
+    "wall": 124423,
+    "crashed": false
+  }
+]

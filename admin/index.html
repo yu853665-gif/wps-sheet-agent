@@ -1,0 +1,492 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>WPS 表格 Agent · 控制台</title>
+<style>
+    :root {
+        --bg: #f6f7f9;
+        --panel: #ffffff;
+        --ink: #1f2328;
+        --muted: #6b7280;
+        --line: #e5e7eb;
+        --ok: #1a7f37;
+        --warn: #9a6700;
+        --err: #a3231b;
+        --accent: #1f2328;
+    }
+    * { box-sizing: border-box; }
+    body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--ink);
+        font: 14px/1.6 -apple-system, "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+    }
+    code, .mono, pre, .pill {
+        font-family: ui-monospace, SFMono-Regular, Consolas, "Cascadia Mono", monospace;
+    }
+    a { color: inherit; }
+
+    header {
+        position: sticky;
+        top: 0;
+        z-index: 10;
+        background: rgba(255, 255, 255, 0.92);
+        backdrop-filter: blur(8px);
+        border-bottom: 1px solid var(--line);
+        padding: 14px 22px;
+        display: flex;
+        align-items: center;
+        gap: 16px;
+        flex-wrap: wrap;
+    }
+    header h1 { font-size: 16px; margin: 0; letter-spacing: .5px; font-weight: 600; }
+    header .sub { color: var(--muted); font-size: 12px; }
+    .pills { display: flex; gap: 8px; margin-left: auto; flex-wrap: wrap; }
+    .pill {
+        font-size: 12px;
+        border: 1px solid var(--line);
+        border-radius: 999px;
+        padding: 3px 10px;
+        background: #fff;
+        white-space: nowrap;
+    }
+    .pill b { font-weight: 600; }
+    .pill.ok { color: var(--ok); border-color: #cfe8d8; background: #f2fbf5; }
+    .pill.err { color: var(--err); border-color: #f3d2d0; background: #fdf4f3; }
+    .pill.warn { color: var(--warn); border-color: #f2e3c3; background: #fffaf0; }
+
+    .topband { padding: 18px 22px 0; }
+    .topband .kv {
+        /* 通栏时横向铺开，窄屏自动折成单列 */
+        grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+    }
+    .topband .kv .k { grid-column: auto; }
+
+    main {
+        display: grid;
+        grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+        gap: 18px;
+        padding: 18px 22px 40px;
+        align-items: start;
+    }
+    @media (max-width: 1080px) {
+        main { grid-template-columns: 1fr; }
+    }
+
+    section.card {
+        background: var(--panel);
+        border: 1px solid var(--line);
+        border-radius: 12px;
+        overflow: hidden;
+    }
+    section.card > h2 {
+        margin: 0;
+        padding: 12px 16px;
+        font-size: 13px;
+        font-weight: 600;
+        letter-spacing: .4px;
+        border-bottom: 1px solid var(--line);
+        display: flex;
+        align-items: center;
+        gap: 8px;
+    }
+    section.card > h2 .count { color: var(--muted); font-weight: 400; }
+    section.card > .body { padding: 14px 16px; }
+
+    /* 分组标题 */
+    .group { margin-bottom: 18px; }
+    .group:last-child { margin-bottom: 0; }
+    .group-title {
+        font-size: 12px;
+        color: var(--muted);
+        letter-spacing: 1px;
+        text-transform: uppercase;
+        margin: 0 0 8px;
+    }
+
+    .tool {
+        border: 1px solid var(--line);
+        border-radius: 10px;
+        padding: 10px 12px;
+        margin-bottom: 8px;
+        background: #fcfcfd;
+        transition: border-color .15s ease, background .15s ease;
+    }
+    .tool:hover { border-color: #d0d7de; background: #fff; }
+    .tool .head { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+    .tool .name { font-weight: 600; font-size: 13px; }
+    .tool .desc { color: var(--muted); font-size: 12.5px; margin-top: 2px; }
+    .tool .params { margin-top: 6px; display: flex; flex-wrap: wrap; gap: 6px; }
+    .chip {
+        font-size: 11.5px;
+        border: 1px solid var(--line);
+        border-radius: 6px;
+        padding: 1px 6px;
+        color: #374151;
+        background: #fff;
+        font-family: ui-monospace, Consolas, monospace;
+    }
+    .chip.req { border-color: #d0d7de; color: #111827; }
+    .chip.opt { color: var(--muted); }
+    .copy {
+        margin-left: auto;
+        border: 1px solid var(--line);
+        background: #fff;
+        color: var(--muted);
+        border-radius: 6px;
+        font-size: 11.5px;
+        padding: 2px 8px;
+        cursor: pointer;
+    }
+    .copy:hover { color: var(--ink); border-color: #d0d7de; }
+
+    table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+    th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+    th { color: var(--muted); font-weight: 500; font-size: 11.5px; letter-spacing: .4px; }
+    td.mono { font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
+    tr:last-child td { border-bottom: 0; }
+    .method { font-weight: 600; }
+    .method.GET { color: #0a3069; }
+    .method.POST { color: #6f42c1; }
+
+    .actions { display: flex; flex-wrap: wrap; gap: 8px; }
+    button.act {
+        border: 1px solid var(--line);
+        background: #fff;
+        border-radius: 8px;
+        padding: 6px 12px;
+        font-size: 12.5px;
+        cursor: pointer;
+        color: var(--ink);
+    }
+    button.act:hover { border-color: #d0d7de; background: #f9fafb; }
+    button.act:active { transform: translateY(1px); }
+    pre.out {
+        margin: 10px 0 0;
+        background: #0d1117;
+        color: #e6edf3;
+        border-radius: 8px;
+        padding: 10px 12px;
+        font-size: 12px;
+        max-height: 260px;
+        overflow: auto;
+        white-space: pre-wrap;
+        word-break: break-all;
+    }
+
+    ul.log { list-style: none; margin: 0; padding: 0; font-size: 12px; max-height: 420px; overflow: auto; }
+    ul.log li {
+        padding: 3px 0;
+        border-bottom: 1px dashed #eef0f3;
+        display: flex;
+        gap: 8px;
+        font-family: ui-monospace, Consolas, monospace;
+        white-space: pre-wrap;
+        word-break: break-all;
+    }
+    ul.log li:last-child { border-bottom: 0; }
+    ul.log .ms { flex: 0 0 auto; color: var(--muted); }
+    ul.log .ms.slow { color: var(--warn); font-weight: 600; }
+    ul.log .ms.very { color: var(--err); font-weight: 600; }
+    .hint { color: var(--muted); font-size: 12px; }
+    .kv { display: grid; grid-template-columns: 96px 1fr; gap: 4px 10px; font-size: 12.5px; }
+    .topband .kv > div { min-width: 0; }
+    .kv .k { color: var(--muted); }
+    .kv .v { font-family: ui-monospace, Consolas, monospace; word-break: break-all; }
+</style>
+</head>
+<body>
+
+<header>
+    <div>
+        <h1>WPS 表格 Agent · 控制台</h1>
+        <div class="sub">本地服务 / 加载项桥接 / 功能目录 / 实时操作日志</div>
+    </div>
+    <div class="pills" id="pills">
+        <span class="pill">连接中…</span>
+    </div>
+</header>
+
+<!-- 状态通栏：不管窗口多窄，第一屏就能看到服务和加载项是否正常 -->
+<div class="topband">
+    <section class="card">
+        <h2>服务状态</h2>
+        <div class="body">
+            <div class="kv" id="statusKv"></div>
+        </div>
+    </section>
+</div>
+
+<main>
+    <!-- 左：功能目录 -->
+    <section class="card">
+        <h2>Agent 工具 <span class="count" id="toolCount"></span></h2>
+        <div class="body" id="tools">
+            <p class="hint">加载中…</p>
+        </div>
+    </section>
+
+    <!-- 右：快捷操作 / 接口 / 日志 -->
+    <div>
+        <section class="card" style="margin-bottom:18px">
+            <h2>快捷操作</h2>
+            <div class="body">
+                <div class="actions">
+                    <button class="act" data-act="sheets">列出工作表</button>
+                    <button class="act" data-act="head">读当前表首 20 行</button>
+                    <button class="act" data-act="profile">列画像</button>
+                    <button class="act" data-act="context">工作簿结构</button>
+                    <button class="act" data-act="probe">真机能力探测</button>
+                    <button class="act" data-act="reload">重载面板</button>
+                </div>
+                <pre class="out" id="out">点上面任一按钮，结果会显示在这里。</pre>
+            </div>
+        </section>
+
+        <section class="card" style="margin-bottom:18px">
+            <h2>REST 接口 <span class="count" id="restCount"></span></h2>
+            <div class="body">
+                <table id="restTable">
+                    <thead><tr><th>方法</th><th>路径</th><th>作用</th></tr></thead>
+                    <tbody></tbody>
+                </table>
+            </div>
+        </section>
+
+        <section class="card">
+            <h2>实时操作日志 <span class="count" id="opCount"></span></h2>
+            <div class="body">
+                <p class="hint" style="margin:0 0 8px">
+                    服务端记录每个桥接操作的耗时。没有 <code>[op]</code> 行＝请求没到加载项；
+                    出现 <code>[queue]</code> 行＝加载项单线程在排队，这就是「越用越卡」的真相。
+                </p>
+                <ul class="log" id="oplog"><li class="hint">加载中…</li></ul>
+            </div>
+        </section>
+    </div>
+</main>
+
+<script>
+/* ------------------------------------------------------------------ *
+ * 控制台
+ *
+ * 全部走本机服务，不依赖任何构建：页面本身就是静态文件，
+ * 由 server.js 从工程目录直接托管（/admin）。
+ * ------------------------------------------------------------------ */
+
+const $ = (id) => document.getElementById(id)
+const esc = (s) => String(s == null ? '' : s)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+
+async function api(path, body) {
+    const opt = body === undefined
+        ? { cache: 'no-store' }
+        : {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+            cache: 'no-store'
+        }
+    const res = await fetch(path, opt)
+    const text = await res.text()
+    let data
+    try { data = JSON.parse(text) } catch { data = { ok: false, error: text.slice(0, 400) } }
+    return data
+}
+
+/* ---------------- 状态 ---------------- */
+
+async function refreshStatus() {
+    const pills = $('pills')
+    const kv = $('statusKv')
+    try {
+        const h = await api('/health')
+        const r = h.result || h
+        const uptime = r.uptime == null ? '?' : (r.uptime > 120 ? `${Math.round(r.uptime / 60)} 分钟` : `${r.uptime} 秒`)
+        const clients = r.clients || 0
+
+        pills.innerHTML = [
+            `<span class="pill ok">服务 <b>在线</b></span>`,
+            `<span class="pill ${clients ? 'ok' : 'warn'}">加载项 <b>${clients ? '已连接' : '未连接'}</b></span>`,
+            `<span class="pill">运行 <b>${uptime}</b></span>`
+        ].join('')
+
+        const v = await api('/api/version')
+        kv.innerHTML = `
+            <div class="k">进程 PID</div><div class="v">${esc(r.pid)}</div>
+            <div class="k">启动于</div><div class="v">${esc((r.startedAt || '').replace('T', ' ').slice(0, 19))}</div>
+            <div class="k">源码指纹</div><div class="v">${esc((v.result || v).version || '-')}</div>
+            <div class="k">桥接连接</div><div class="v">${clients} 个${clients ? '' : '（在 WPS 里打开「表格 Agent」面板即可连接）'}</div>`
+    } catch (e) {
+        pills.innerHTML = `<span class="pill err">服务 <b>离线</b></span>`
+        kv.innerHTML = `<div class="k">错误</div><div class="v">${esc(e.message)}</div>`
+    }
+}
+
+/* ---------------- 功能目录 ---------------- */
+
+/** 工具分组：按用途归类，别一口气列 23 个让人看花眼。 */
+const GROUPS = [
+    { title: '读取与查看', names: ['read_range', 'inspect_sheet', 'profile_range', 'find_cells', 'locate_extent', 'list_sheets'] },
+    { title: '写入与公式', names: ['write_range', 'set_formula', 'fill_formula', 'fill_series', 'paste_values', 'recalculate'] },
+    { title: '清洗与整理', names: ['replace_cells', 'remove_duplicates', 'set_filter', 'sort_range', 'insert_delete', 'copy_range'] },
+    { title: '版式与结构', names: ['format_range', 'merge_cells', 'auto_fit', 'freeze_panes', 'manage_sheet'] },
+    { title: '组合', names: ['batch'] }
+]
+
+function exampleFor(tool) {
+    const props = (tool.function.parameters && tool.function.parameters.properties) || {}
+    const req = (tool.function.parameters && tool.function.parameters.required) || []
+    const obj = {}
+    for (const [k, v] of Object.entries(props)) {
+        if (!req.includes(k)) continue
+        obj[k] = v.type === 'number' ? 10 : (v.type === 'boolean' ? true : (v.type === 'array' ? ['A'] : 'Sheet1!A1'))
+    }
+    if (!Object.keys(obj).length) {
+        const first = Object.keys(props)[0]
+        if (first) obj[first] = props[first].type === 'number' ? 10 : 'Sheet1!A1'
+    }
+    return JSON.stringify({ tool: tool.function.name, args: obj })
+}
+
+function renderTools(data) {
+    const tools = (data.result || data).tools || []
+    const byName = new Map(tools.map((t) => [t.function.name, t]))
+    $('toolCount').textContent = `共 ${tools.length} 个`
+
+    const html = GROUPS.map((g) => {
+        const items = g.names.map((n) => byName.get(n)).filter(Boolean)
+        if (!items.length) return ''
+        const cards = items.map((t) => {
+            const f = t.function
+            const props = (f.parameters && f.parameters.properties) || {}
+            const req = (f.parameters && f.parameters.required) || []
+            const chips = Object.keys(props).map((k) =>
+                `<span class="chip ${req.includes(k) ? 'req' : 'opt'}">${esc(k)}${req.includes(k) ? '' : '?'}</span>`
+            ).join('')
+            return `
+                <div class="tool">
+                    <div class="head">
+                        <span class="name">${esc(f.name)}</span>
+                        <button class="copy" data-copy="${esc(exampleFor(t))}">复制示例</button>
+                    </div>
+                    <div class="desc">${esc(f.description || '')}</div>
+                    ${chips ? `<div class="params">${chips}</div>` : ''}
+                </div>`
+        }).join('')
+        return `<div class="group"><p class="group-title">${esc(g.title)}</p>${cards}</div>`
+    }).join('')
+
+    // 没归类的工具也列出来，避免以后新增工具「隐身」
+    const known = new Set(GROUPS.flatMap((g) => g.names))
+    const rest = tools.filter((t) => !known.has(t.function.name))
+    const extra = rest.length
+        ? `<div class="group"><p class="group-title">其它</p>${rest.map((t) => `
+            <div class="tool"><div class="head"><span class="name">${esc(t.function.name)}</span></div>
+            <div class="desc">${esc(t.function.description || '')}</div></div>`).join('')}</div>`
+        : ''
+
+    $('tools').innerHTML = html + extra
+    $('tools').addEventListener('click', (ev) => {
+        const btn = ev.target.closest('.copy')
+        if (!btn) return
+        const text = btn.getAttribute('data-copy')
+        navigator.clipboard?.writeText(text).then(() => {
+            btn.textContent = '已复制'
+            setTimeout(() => { btn.textContent = '复制示例' }, 1200)
+        }).catch(() => {
+            btn.textContent = '复制失败'
+            setTimeout(() => { btn.textContent = '复制示例' }, 1200)
+        })
+    })
+}
+
+function renderRest(data) {
+    const rest = (data.result || data).rest || []
+    $('restCount').textContent = `共 ${rest.length} 个`
+    $('restTable').querySelector('tbody').innerHTML = rest.map((r) => `
+        <tr>
+            <td class="method ${esc(r.method)}">${esc(r.method)}</td>
+            <td class="mono">${esc(r.path)}</td>
+            <td>${esc(r.desc || '')}</td>
+        </tr>`).join('')
+}
+
+/* ---------------- 快捷操作 ---------------- */
+
+async function runAction(act) {
+    const out = $('out')
+    out.textContent = '执行中…'
+    const map = {
+        sheets: ['/api/sheets', undefined],
+        head: ['/api/read', { address: '', maxRows: 20 }],
+        profile: ['/api/profile', { address: '' }],
+        context: ['/api/context', {}],
+        probe: ['/api/probe', {}],
+        reload: ['/api/reload', {}]
+    }
+    const [path, body] = map[act]
+    try {
+        const data = await api(path, body)
+        const payload = data.result !== undefined ? data.result : data
+        let text = typeof payload === 'string' ? payload : JSON.stringify(payload, null, 2)
+        if (text.length > 8000) text = `${text.slice(0, 8000)}\n…（已截断）`
+        out.textContent = data.ok === false ? `错误：${data.error}` : text
+    } catch (e) {
+        out.textContent = `请求失败：${e.message}`
+    }
+}
+
+/* ---------------- 实时日志 ---------------- */
+
+function renderOps(data) {
+    const list = (data.result || data).lines || []
+    $('opCount').textContent = list.length ? `最近 ${list.length} 条` : ''
+    const ul = $('oplog')
+    if (!list.length) {
+        ul.innerHTML = '<li class="hint">暂无操作记录（发起一次对话或调用一次接口就会出现）</li>'
+        return
+    }
+    ul.innerHTML = list.map((line) => {
+        // [op] read 3ms  address=...    /    [queue] sort 排在 1 个请求之后
+        const m = line.match(/\[op\]\s+(\S+)\s+(\d+)ms(.*)$/)
+        if (m) {
+            const ms = Number(m[2])
+            const cls = ms >= 5000 ? 'very' : (ms >= 1500 ? 'slow' : '')
+            return `<li><span class="ms ${cls}">${ms}ms</span><span>${esc(m[1])}${esc(m[3] || '')}</span></li>`
+        }
+        return `<li><span class="ms"></span><span>${esc(line)}</span></li>`
+    }).join('')
+}
+
+/* ---------------- 启动 ---------------- */
+
+$('pills').innerHTML = '<span class="pill">连接中…</span>'
+
+document.querySelector('.actions').addEventListener('click', (ev) => {
+    const btn = ev.target.closest('button.act')
+    if (btn) runAction(btn.dataset.act)
+})
+
+;(async () => {
+    try {
+        const feats = await api('/api/features')
+        renderTools(feats)
+        renderRest(feats)
+    } catch (e) {
+        $('tools').innerHTML = `<p class="hint">功能目录读取失败：${esc(e.message)}</p>`
+    }
+    refreshStatus()
+    setInterval(refreshStatus, 5000)
+
+    const tick = async () => {
+        try { renderOps(await api('/api/ops?lines=60')) } catch { /* 服务重启中 */ }
+    }
+    tick()
+    setInterval(tick, 3000)
+})()
+</script>
+</body>
+</html>

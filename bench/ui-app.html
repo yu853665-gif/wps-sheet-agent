@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="utf-8">
+    <title>真实面板 · 指定宽度</title>
+    <!--
+      开发用：把真实任务窗格塞进指定宽度的 iframe 里。
+      WPS 任务窗格最窄约 300px，而普通浏览器窗口远宽于此，
+      @media (max-width: 399px) 那一档在浏览器里根本触发不到 ——
+      用这个页就能按真实视口检查窄面板。
+
+      用法：/bench/ui-app.html?w=300   （默认 300，高度默认 720）
+    -->
+    <style>
+        html, body { margin: 0; background: #eef0f4; }
+        iframe { display: block; border: 1px solid #d6dae1; border-radius: 10px; margin: 10px; background: #fff; }
+    </style>
+</head>
+<body>
+<iframe id="pane" width="300" height="720"></iframe>
+<script>
+    const q = new URLSearchParams(location.search)
+    const w = Math.max(240, Math.min(720, Number(q.get('w')) || 300))
+    const h = Math.max(360, Math.min(1200, Number(q.get('h')) || 720))
+    const f = document.getElementById('pane')
+    f.width = w
+    f.height = h
+    f.src = `../src/ui/taskpane.html?_=${Date.now()}`
+</script>
+</body>
+</html>

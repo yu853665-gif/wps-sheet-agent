@@ -1,0 +1,110 @@
+[
+  {
+    "id": "D1",
+    "text": "汇总里计科那个 32，是跟着明细自动变的吗？我在计科26 加一个人，它会变吗",
+    "ms": 27545,
+    "nCalls": 6,
+    "failed": 0,
+    "wall": 27747,
+    "crashed": false
+  },
+  {
+    "id": "D2",
+    "text": "我把参数表的奖学金比例改成 8%，汇总的名额怎么没跟着变",
+    "ms": 45044,
+    "nCalls": 11,
+    "failed": 1,
+    "wall": 45380,
+    "crashed": false
+  },
+  {
+    "id": "D3",
+    "text": "我想把计科26 的绩点那列删掉，会影响别的表吗",
+    "ms": 63496,
+    "nCalls": 13,
+    "failed": 2,
+    "wall": 63784,
+    "crashed": false
+  },
+  {
+    "id": "D4",
+    "text": "在汇总再加一列，统计各专业绩点低于 3.0 的人数",
+    "ms": 96836,
+    "nCalls": 19,
+    "failed": 0,
+    "wall": 97096,
+    "crashed": false
+  },
+  {
+    "id": "E1",
+    "text": "把成绩明细的课程列全部改成\"高等数学A\"",
+    "ms": 20585,
+    "nCalls": 7,
+    "failed": 1,
+    "wall": 20861,
+    "crashed": false
+  },
+  {
+    "id": "E2",
+    "text": "刚才那步改错了，退回去",
+    "ms": 131283,
+    "nCalls": 18,
+    "failed": 4,
+    "wall": 131551,
+    "crashed": false
+  },
+  {
+    "id": "E3",
+    "text": "打开 _备份_成绩明细 那张表，里面的公式还指得对吗",
+    "ms": 5975,
+    "nCalls": 3,
+    "failed": 3,
+    "wall": 6224,
+    "crashed": false
+  },
+  {
+    "id": "E4",
+    "text": "备份表太多了，清一下，每张留最近一份",
+    "ms": 22618,
+    "nCalls": 4,
+    "failed": 3,
+    "wall": 22868,
+    "crashed": false
+  },
+  {
+    "id": "F1",
+    "text": "这表看着有点乱，你帮我整理一下",
+    "ms": 226006,
+    "nCalls": 28,
+    "failed": 1,
+    "wall": 226262,
+    "crashed": false
+  },
+  {
+    "id": "F2",
+    "text": "按这个趋势，预测一下下学期的平均绩点",
+    "ms": 126425,
+    "nCalls": 17,
+    "failed": 1,
+    "wall": 126699,
+    "crashed": false
+  },
+  {
+    "id": "F3",
+    "text": "成绩明细里空着的都填 0",
+    "ms": 51807,
+    "nCalls": 7,
+    "failed": 0,
+    "wall": 52069,
+    "crashed": false
+  },
+  {
+    "id": "F4",
+    "text": "把成绩明细的 K 列删掉，那列没用",
+    "ms": 16837,
+    "nCalls": 5,
+    "failed": 1,
+    "wall": 17111,
+    "crashed": false
+  }
+]

@@ -1,0 +1,288 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>WPS 表格 Agent</title>
+    <style>
+        :root {
+            --bg: #ffffff;
+            --bg-soft: #f7f8fa;
+            --ink: #14181f;
+            --ink-soft: #414b5a;
+            --muted: #8b93a1;
+            --line: #e9ebef;
+            --line-strong: #d6dae1;
+            --accent: #2f6df6;
+            --ok: #0f7b57;
+            --ok-bg: #eaf7f1;
+            --warn: #96620a;
+            --warn-bg: #fdf6e6;
+            --err: #b42318;
+            --err-bg: #fdf1f0;
+            --mono: "Cascadia Mono", Consolas, monospace;
+            --sans: "Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI", system-ui, sans-serif;
+        }
+        @media (prefers-color-scheme: dark) {
+            :root {
+                --bg: #14161b;
+                --bg-soft: #1a1d24;
+                --ink: #e9ecf2;
+                --ink-soft: #c2c8d3;
+                --muted: #8a92a1;
+                --line: #262a33;
+                --line-strong: #343a46;
+                --accent: #6d9bff;
+                --ok: #4ecf9a;
+                --ok-bg: #11251d;
+                --warn: #e0b05a;
+                --warn-bg: #2a2113;
+                --err: #ff8b81;
+                --err-bg: #2a1614;
+            }
+        }
+        * { box-sizing: border-box; }
+        body {
+            margin: 0;
+            padding: 16px;
+            background: var(--bg);
+            color: var(--ink);
+            font: 13px/1.6 var(--sans);
+        }
+        .card { display: flex; flex-direction: column; gap: 12px; }
+        .head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+        h1 { margin: 0; font-size: 15px; font-weight: 600; }
+        .badge {
+            font-size: 11px;
+            padding: 2px 8px;
+            border-radius: 999px;
+            border: 1px solid var(--line);
+            background: var(--bg-soft);
+            color: var(--muted);
+        }
+        .badge.ok { color: var(--ok); background: var(--ok-bg); border-color: transparent; }
+        .badge.err { color: var(--err); background: var(--err-bg); border-color: transparent; }
+        .kv {
+            display: grid;
+            grid-template-columns: 74px 1fr;
+            gap: 6px 10px;
+            padding: 10px 12px;
+            border: 1px solid var(--line);
+            border-radius: 9px;
+            background: var(--bg-soft);
+            font-size: 12px;
+        }
+        .k { color: var(--muted); }
+        .v { word-break: break-all; color: var(--ink); }
+        .v code { font-family: var(--mono); font-size: 11.5px; }
+        .field { display: flex; flex-direction: column; gap: 6px; }
+        .field label { font-size: 12px; color: var(--ink-soft); }
+        .field input {
+            width: 100%;
+            height: 34px;
+            padding: 0 10px;
+            border: 1px solid var(--line-strong);
+            border-radius: 8px;
+            background: var(--bg);
+            color: var(--ink);
+            font: 13px var(--mono);
+            outline: none;
+        }
+        .field input:focus { border-color: var(--accent); }
+        .note {
+            padding: 8px 10px;
+            border-radius: 8px;
+            font-size: 12px;
+            background: var(--bg-soft);
+            color: var(--muted);
+        }
+        .note.warn { background: var(--warn-bg); color: var(--warn); }
+        .note.ok { background: var(--ok-bg); color: var(--ok); }
+        .note.err { background: var(--err-bg); color: var(--err); }
+        .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 2px; }
+        button {
+            height: 30px;
+            padding: 0 12px;
+            border-radius: 8px;
+            border: 1px solid var(--line-strong);
+            background: var(--bg);
+            color: var(--ink);
+            font: inherit;
+            font-size: 12.5px;
+            cursor: pointer;
+        }
+        button:hover { background: var(--bg-soft); }
+        button.primary {
+            background: var(--ink);
+            border-color: var(--ink);
+            color: var(--bg);
+        }
+        button.danger { color: var(--err); background: var(--err-bg); border-color: transparent; }
+        button:disabled { opacity: .5; cursor: default; }
+        [hidden] { display: none !important; }
+    </style>
+</head>
+<body>
+<div class="card" id="app"></div>
+<script>
+(function () {
+    const params = new URLSearchParams(location.search)
+    const mode = params.get('mode') || 'status'
+    const root = document.getElementById('app')
+    const app = window.Application
+
+    function esc(s) {
+        return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    }
+
+    function closeSelf() {
+        try { window.close() } catch {}
+    }
+
+    if (mode === 'formula') {
+        const wb = app && app.ActiveWorkbook
+        let blocked = ''
+        let sel = null
+        let addr = ''
+        if (!wb) {
+            blocked = '当前没有打开的表格文档，无法写入。'
+        } else {
+            try { if (wb.ReadOnly) blocked = '当前工作簿为只读状态，无法写入公式或内容。' } catch {}
+            try { if (!blocked && app.ActiveSheet && app.ActiveSheet.ProtectContents) blocked = '当前工作表已开启保护，无法写入公式或内容。' } catch {}
+            if (!blocked) {
+                try { sel = app.Selection } catch { sel = null }
+                if (!sel || typeof sel.Address !== 'function') blocked = '当前没有可用选区。'
+                else {
+                    try { addr = String(sel.Address()).replace(/\$/g, '') } catch { addr = '当前选区' }
+                }
+            }
+        }
+
+        let currentVal = ''
+        if (sel) {
+            try {
+                const f = sel.Formula
+                currentVal = typeof f === 'string' ? f : String(sel.Value2 ?? '')
+            } catch {}
+        }
+
+        root.innerHTML =
+            '<div class="head"><h1>写入公式 / 数值</h1>' +
+            `<span class="badge">${esc(addr || '无选区')}</span></div>` +
+            (blocked
+                ? `<div class="note warn">${esc(blocked)}</div>`
+                : '<div class="field"><label for="valInput">以 <code>=</code> 开头按公式写入，否则按普通值写入：</label>' +
+                  `<input id="valInput" type="text" placeholder="例如 =SUM(B2:B10)" value="${esc(currentVal)}"></div>`) +
+            '<div class="note" id="msg" hidden></div>' +
+            '<div class="actions">' +
+            (blocked ? '' : '<button class="danger" id="btnClear" type="button">清空选区</button>') +
+            '<button id="btnCancel" type="button">' + (blocked ? '关闭' : '取消') + '</button>' +
+            (blocked ? '' : '<button class="primary" id="btnApply" type="button">写入</button>') +
+            '</div>'
+
+        const msgEl = document.getElementById('msg')
+        const showMsg = (ok, text) => {
+            msgEl.hidden = false
+            msgEl.className = 'note ' + (ok ? 'ok' : 'err')
+            msgEl.textContent = text
+        }
+
+        document.getElementById('btnCancel').addEventListener('click', closeSelf)
+        if (!blocked) {
+            const input = document.getElementById('valInput')
+            input.focus()
+            input.select()
+
+            const apply = () => {
+                const text = input.value.trim()
+                try {
+                    if (!text) {
+                        sel.ClearContents()
+                        showMsg(true, `已清空 ${addr} 内容`)
+                    } else if (text.startsWith('=')) {
+                        sel.Formula = text
+                        showMsg(true, `已在 ${addr} 写入公式：${text}`)
+                    } else {
+                        sel.Value2 = text
+                        showMsg(true, `已在 ${addr} 写入值：${text}`)
+                    }
+                    setTimeout(closeSelf, 500)
+                } catch (e) {
+                    showMsg(false, '写入失败：' + ((e && e.message) || e))
+                }
+            }
+
+            document.getElementById('btnApply').addEventListener('click', apply)
+            document.getElementById('btnClear').addEventListener('click', () => {
+                try {
+                    sel.ClearContents()
+                    showMsg(true, `已清空 ${addr} 内容`)
+                    setTimeout(closeSelf, 500)
+                } catch (e) {
+                    showMsg(false, '清空失败：' + ((e && e.message) || e))
+                }
+            })
+            input.addEventListener('keydown', (e) => {
+                if (e.key === 'Enter') { e.preventDefault(); apply() }
+                if (e.key === 'Escape') closeSelf()
+            })
+        }
+        return
+    }
+
+    // 默认 mode === 'status'
+    let url = 'ws://127.0.0.1:8787/bridge'
+    let status = '未连接'
+    try {
+        url = (app && app.PluginStorage && app.PluginStorage.getItem('agent_api_url')) || url
+        status = (app && app.PluginStorage && app.PluginStorage.getItem('agent_bridge_status')) || status
+    } catch {}
+    const ok = status === '已连接'
+    const doc = app && app.ActiveWorkbook
+    let docName = '未打开文档'
+    let sheetsText = '—'
+    if (doc) {
+        docName = doc.Name || '未命名'
+        const names = []
+        try {
+            const n = doc.Sheets.Count
+            for (let i = 1; i <= n; i++) names.push(doc.Sheets.Item(i).Name)
+        } catch {}
+        sheetsText = names.join('、') || '无'
+    }
+    const httpBase = location.origin && location.origin.startsWith('http') ? location.origin : 'http://127.0.0.1:8787'
+
+    root.innerHTML =
+        '<div class="head"><h1>WPS 表格 Agent · 服务状态</h1>' +
+        `<span class="badge ${ok ? 'ok' : 'err'}">${esc(status)}</span></div>` +
+        '<div class="kv">' +
+        `<div class="k">REST 接口</div><div class="v"><code>${esc(httpBase)}</code></div>` +
+        `<div class="k">WebSocket</div><div class="v"><code>${esc(url)}</code></div>` +
+        `<div class="k">当前工作簿</div><div class="v">${esc(docName)}</div>` +
+        `<div class="k">工作表</div><div class="v">${esc(sheetsText)}</div>` +
+        '</div>' +
+        '<div class="note" id="copyTip">本地服务由守护进程或 <code>start.bat</code> 托管，可对外部脚本提供表格 REST API。</div>' +
+        '<div class="actions">' +
+        '<button id="btnCopy" type="button">复制接口地址</button>' +
+        '<button class="primary" id="btnClose" type="button">关闭</button>' +
+        '</div>'
+
+    document.getElementById('btnClose').addEventListener('click', closeSelf)
+    document.getElementById('btnCopy').addEventListener('click', () => {
+        const tip = document.getElementById('copyTip')
+        const done = () => { tip.className = 'note ok'; tip.textContent = '已复制接口地址：' + httpBase }
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(httpBase).then(done).catch(() => {})
+        } else {
+            const ta = document.createElement('textarea')
+            ta.value = httpBase
+            document.body.appendChild(ta)
+            ta.select()
+            try { document.execCommand('copy'); done() } catch {}
+            ta.remove()
+        }
+    })
+})()
+</script>
+</body>
+</html>

@@ -1,0 +1,1556 @@
+/**
+ * server.js —— 本地服务（REST API + 加载项托管 + WebSocket 桥接）
+ *
+ * 只有运行在 WPS 进程内的加载项才能操作当前打开的表格，因此：
+ *   外部调用方 ──HTTP──> 本服务 ──WebSocket──> 加载项 ──JSAPI──> 表格
+ *
+ * 本服务同时托管加载项的静态资源，好处有两个：
+ *   1. 加载项以 http:// 加载，绕开 file:// 下 ES 模块与 WebSocket 的同源限制；
+ *   2. 加载项与 API 同源，WebSocket 桥接不需要任何跨域处理。
+ *
+ * 启动：node server/server.js [--port 8787] [--token xxx]
+ */
+
+import http from 'node:http'
+import { spawn } from 'node:child_process'
+import { WebSocketServer } from 'ws'
+import { randomUUID } from 'node:crypto'
+import { readFileSync, existsSync, statSync, writeFileSync, mkdirSync, readdirSync, openSync, closeSync, renameSync } from 'node:fs'
+import { dirname, join, extname, normalize } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { homedir } from 'node:os'
+import { SessionStore, sessionStoreInfo } from './sessions.js'
+import { CheckpointStore, checkpointStoreInfo } from './checkpoints.js'
+import { LOG_DIR, LOG_FILE, PID_FILE, SUP_PID_FILE, STOP_FLAG } from './paths.js'
+
+const __dirname = dirname(fileURLToPath(import.meta.url))
+
+/** 加载项静态资源根目录（构建产物）。 */
+/** 进程启动时刻（/health 用来判断是否重启过）。 */
+const BOOT_AT = new Date().toISOString()
+
+/** 块登记簿的落盘文件：localStorage 靠不住时它就是唯一能找回「写到哪」的地方。 */
+const BLOCKS_FILE = join(LOG_DIR || '.', 'agent-blocks.json')
+
+function readBlockStore() {
+    try {
+        const raw = readFileSync(BLOCKS_FILE, 'utf8')
+        const obj = JSON.parse(raw)
+        return obj && typeof obj === 'object' && !Array.isArray(obj) ? obj : {}
+    } catch { return {} }
+}
+
+function writeBlockStore(all) {
+    try {
+        mkdirSync(dirname(BLOCKS_FILE), { recursive: true })
+        writeFileSync(BLOCKS_FILE, JSON.stringify(all))
+    } catch { /* 落盘失败不影响写表格本身 */ }
+}
+
+/**
+ * 进程级 LLM 会话 id。
+ *
+ * OpenCode 的 Go 网关按 `x-opencode-session` 做会话路由，缺这个头直接回
+ * 400 MissingSessionID —— 不是密钥错、也不是模型名错。面板通常会带自己的
+ * 会话 id，没带的时候用这个兜底，保证同一进程内路由稳定。
+ */
+const LLM_SESSION_ID = randomUUID()
+
+// LOG_FILE / PID_FILE / STOP_FLAG 统一在 paths.js 定义（与 watchdog 共用同一份）
+
+const ADDON_ROOT = join(__dirname, '..', 'dist')
+const PROJECT_ROOT = join(__dirname, '..')
+
+/**
+ * 计算加载项源码指纹（文件数 + 最新 mtime + 总字节数）。
+ *
+ * 只扫 src/ 与几个入口文件 —— 面板据此判断「要不要重新载入」，
+ * 扫整个工程会把 node_modules 也带进来，慢且无意义。
+ */
+let _verCache = { at: 0, ver: '' }
+function addonVersion() {
+    if (Date.now() - _verCache.at < 800) return _verCache.ver
+    let count = 0
+    let maxMtime = 0
+    let bytes = 0
+    /** 累加一个文件的指纹；stat 失败（文件刚被删/改名）就当没看见 */
+    const addFile = (p) => {
+        try {
+            const st = statSync(p)
+            count++
+            bytes += st.size
+            if (st.mtimeMs > maxMtime) maxMtime = st.mtimeMs
+        } catch { /* ignore */ }
+    }
+    const walk = (dir) => {
+        let items = []
+        try { items = readdirSync(dir, { withFileTypes: true }) } catch { return }
+        for (const it of items) {
+            const p = join(dir, it.name)
+            if (it.isDirectory()) walk(p)
+            else if (/\.(js|mjs|css|html|json)$/.test(it.name)) addFile(p)
+        }
+    }
+    walk(join(PROJECT_ROOT, 'src'))
+    for (const f of ['index.html', 'ribbon.xml', 'main.js']) addFile(join(PROJECT_ROOT, f))
+    _verCache = { at: Date.now(), ver: `${count}-${Math.round(maxMtime)}-${bytes}` }
+    return _verCache.ver
+}
+
+
+/** 数据目录：与 WPS 加载项注册目录同处，便于排查。 */
+const DATA_DIR = process.env.WPS_AGENT_DATA_DIR ||
+    join(process.env.APPDATA || join(homedir(), 'AppData', 'Roaming'), 'kingsoft', 'wps', 'jsaddons')
+
+/**
+ * 用户配置持久化文件。
+ *
+ * 放在服务端而不是只放加载项里，是因为：
+ *  1. WPS 的 PluginStorage 在部分版本上只随会话有效，重开 WPS 就丢；
+ *  2. 换文档、重开面板都从同一个来源取，用户不必反复填写。
+ */
+const USER_CONFIG_FILE = join(DATA_DIR, 'agent-config.json')
+
+/**
+ * 会话存储。
+ *
+ * 对话记录必须活过面板重载与 WPS 重启，所以放在服务端的数据目录里，
+ * 而不是面板的 sessionStorage —— 后者每次打开都是新的网页上下文。
+ */
+const sessions = new SessionStore(DATA_DIR)
+/** 检查点存档中心存储（支持工作簿一键时间点回退）。 */
+const checkpoints = new CheckpointStore(DATA_DIR)
+
+/** 读取持久化配置。 */
+function readUserConfig() {
+    try {
+        if (!existsSync(USER_CONFIG_FILE)) return {}
+        const raw = readFileSync(USER_CONFIG_FILE, 'utf8')
+        const parsed = JSON.parse(raw)
+        return parsed && typeof parsed === 'object' ? parsed : {}
+    } catch {
+        return {}
+    }
+}
+
+/** 写入持久化配置。 */
+function writeUserConfig(cfg) {
+    try {
+        if (!existsSync(DATA_DIR)) mkdirSync(DATA_DIR, { recursive: true })
+        writeFileSync(USER_CONFIG_FILE, JSON.stringify(cfg, null, 2), 'utf8')
+    } catch (e) {
+        throw new Error(`写入配置文件失败：${e.message}`)
+    }
+}
+
+/** 命令行参数解析。 */
+function parseArgs(argv) {
+    const out = {}
+    for (let i = 2; i < argv.length; i++) {
+        const a = argv[i]
+        if (a === '--port' || a === '-p') out.port = Number(argv[++i])
+        else if (a === '--token' || a === '-t') out.token = argv[++i]
+        else if (a === '--host') out.host = argv[++i]
+    }
+    return out
+}
+
+const args = parseArgs(process.argv)
+
+/** 服务配置。 */
+export const CONFIG = {
+    port: args.port || Number(process.env.WPS_AGENT_PORT) || 8787,
+    host: args.host || process.env.WPS_AGENT_HOST || '127.0.0.1',
+    token: args.token || process.env.WPS_AGENT_TOKEN || ''
+}
+
+/** 已连接的加载项客户端。 */
+const clients = new Set()
+
+/** 等待响应的请求表：id -> { resolve, reject, timer } */
+const pending = new Map()
+
+/** 客户端 ID -> 状态。 */
+const clientState = new Map()
+
+/* ------------------------------------------------------------------ *
+ * 桥接层
+ * ------------------------------------------------------------------ */
+
+/** 耗时可能较长的操作：整表读取、批量填充、排序、复制。给 15 秒肯定不够。 */
+const SLOW_OPS = new Set(['read', 'inspect', 'fill_formula', 'sort', 'shift', 'copy', 'format', 'clear'])
+
+/**
+ * 参数的简短摘要，只为日志可读（不要把整张表的内容写进日志）。
+ */
+function briefParams(params) {
+    if (!params || typeof params !== 'object') return ''
+    const keys = ['address', 'target', 'name', 'tool', 'what', 'formula', 'template', 'action', 'from', 'to']
+    const parts = []
+    for (const k of keys) {
+        if (params[k] === undefined || params[k] === null || params[k] === '') continue
+        let v = String(params[k])
+        if (v.length > 60) v = `${v.slice(0, 60)}…`
+        parts.push(`${k}=${v}`)
+    }
+    if (Array.isArray(params.values) || Array.isArray(params.value)) {
+        const m = params.values || params.value
+        parts.push(`rows=${m.length}`)
+    }
+    return parts.join(' ')
+}
+
+/**
+ * 向所有已连接的加载项广播一个命令，并等待第一个响应。
+ *
+ * 日志里会留下每个 op 的耗时与参数摘要 —— 这是排查「复杂任务卡住」的唯一线索：
+ * 加载项内的工具调用不经过 HTTP，路由日志里根本看不到它们。
+ *
+ * @param {object} cmd { op, params }
+ * @param {number} [timeoutMs] 超时；不传则按 op 自动分级
+ */
+function dispatch(cmd, timeoutMs) {
+    const op = (cmd && cmd.op) || '?'
+    const budget = timeoutMs ?? (SLOW_OPS.has(cmd && cmd.op) ? 60000 : 15000)
+    const started = Date.now()
+    const brief = briefParams(cmd && cmd.params)
+
+    /** 统一的收尾日志。 */
+    const trace = (ok, detail) => {
+        const dur = Date.now() - started
+        const slow = dur >= 1500 ? ' [SLOW]' : ''
+        if (ok) console.log(`[op] ${op} ${dur}ms${slow}  ${brief}`)
+        else console.log(`[op] ${op} ${dur}ms FAILED${slow}  ${brief}  ⟵ ${detail}`)
+    }
+
+    return new Promise((resolve, reject) => {
+        if (!clients.size) {
+            reject(new Error('没有已连接的 WPS 加载项。请在 WPS 表格中打开「表格 Agent」面板以建立连接。'))
+            return
+        }
+        // 加载项里的 JS 是单线程：前一个没回来，后面全在排队。
+        // 「整体越来越慢」的真相往往就是这个，日志里必须能看出来。
+        if (pending.size > 0) {
+            console.log(`[queue] ${op} 排在 ${pending.size} 个请求之后`)
+        }
+
+        const id = randomUUID()
+        const timer = setTimeout(() => {
+            pending.delete(id)
+            trace(false, `timeout ${budget}ms`)
+            reject(new Error(
+                `等待加载项响应超时（${budget}ms）。` +
+                `常见原因：① WPS 弹出了对话框（如「确认删除工作表」）挡住了加载项线程，请先点掉它；` +
+                `② 操作范围过大，缩小区域后重试。`
+            ))
+        }, budget)
+
+        pending.set(id, {
+            resolve: (v) => { trace(true); resolve(v) },
+            reject: (e) => { trace(false, String(e && e.message || e)); reject(e) },
+            timer
+        })
+
+        const payload = JSON.stringify({ id, ...cmd })
+        for (const ws of clients) {
+            if (ws.readyState === 1) ws.send(payload)
+        }
+    })
+}
+
+/* ------------------------------------------------------------------ *
+ * 控制台数据源
+ *
+ * 为什么要单独读工具定义：
+ *   控制台要展示「有哪些功能」，而工具名/描述/参数只在 src/core/tools.js 里。
+ *   直接 import 那份模块（Node 下可以，模块顶层没有浏览器依赖），
+ *   就不用再维护一份手写清单 —— 否则新增工具时页面永远落后一拍。
+ * ------------------------------------------------------------------ */
+
+let _toolCatalogCache = null
+
+async function toolCatalog() {
+    if (_toolCatalogCache) return _toolCatalogCache
+    try {
+        const mod = await import('../src/core/tools.js')
+        _toolCatalogCache = mod.TOOL_SCHEMAS || []
+    } catch (e) {
+        console.warn(`[admin] failed to load tool schemas: ${e.message}`)
+        _toolCatalogCache = []
+    }
+    return _toolCatalogCache
+}
+
+/** REST 接口的用途说明（未登记的新接口会显示为空，至少不会被藏起来）。 */
+const REST_DOC = {
+    'GET /health': '健康检查：进程、连接数、运行时长',
+    'GET /status': '服务与配置摘要',
+    'GET /api/sheets': '列出工作表与当前活动表',
+    'POST /api/context': '工作簿结构文本（与面板 Agent 同口径）',
+    'POST /api/read': '读取区域（offset 分页、visibleOnly 可见行、verify 校验公式）',
+    'POST /api/write': '写入值或公式（二维数组；sheets 广播 / verify 自校验）',
+    'POST /api/analyze': '多表一站式分析（分组聚合+落块+回读）',
+    'POST /api/blocks': '已写块清单（表/区域/时间）',
+    'POST /api/blocks/record': '块登记落盘（面板写块时同步一份，防 localStorage 丢）',
+    'POST /api/blocks/persisted': '读回落盘的块登记',
+    'POST /api/formula': '写单个公式',
+    'POST /api/fill-formula': '按模板批量填充公式（自动相对引用平移）',
+    'POST /api/fill-series': '填数字序列（名次/编号列）',
+    'POST /api/paste-values': '公式固化为静态值',
+    'POST /api/replace': '查找替换（跳过公式格）',
+    'POST /api/dedupe': '按列去重（默认先备份原区域）',
+    'POST /api/filter-to-sheet': '按条件筛选并导出到新表（不改源表）',
+    'POST /api/filter': '自动筛选开关（field+criteria 可按条件筛选）',
+    'POST /api/clear': '清空内容或格式',
+    'POST /api/format': '设置字体/颜色/边框/条件格式',
+    'POST /api/merge': '合并或取消合并',
+    'POST /api/sort': '排序',
+    'POST /api/insert-delete': '插入/删除行列',
+    'POST /api/copy': '复制区域（可跨表、可只复制值）',
+    'POST /api/autofit': '自适应列宽/行高',
+    'POST /api/freeze': '冻结窗格',
+    'POST /api/sheet': '新增/删除/重命名工作表',
+    'POST /api/recalculate': '重算',
+    'POST /api/inspect': '区域概览',
+    'POST /api/selection': '当前选区（preview:true 带前几行内容）',
+    'POST /api/profile': '列画像：去重值/频次/数值区间（exclude 排除旁注区）',
+    'POST /api/audit': '脏数据体检：重复行/文本型数字/首尾空格/同值异型（只读）',
+    'POST /api/group-summary': '分组聚合：groupBy + aggs（profile_range 的 REST 版）',
+    'POST /api/coerce-numbers': '文本型数字转真数值（格式设 General）',
+    'POST /api/cleanup-backups': '列出/清理 _备份_* 表（默认只预览）',
+    'POST /api/find': '查找单元格',
+    'POST /api/extent': '探测已用区域',
+    'POST /api/batch': '一次执行多步',
+    'POST /api/probe': '加载项能力与耗时探测',
+    'POST /api/reload': '让面板重新载入',
+    'GET /api/sessions': '会话列表（?id=xxx 取单个会话全文）',
+    'POST /api/sessions': '会话保存/归档/改名/删除/切换',
+    'POST /llm/chat': 'LLM 代理（流式 SSE）',
+    'POST /log': '面板上报错误日志',
+    'GET /config': '读取面板配置（API Key 已脱敏）',
+    'POST /config': '保存面板配置',
+    'GET /api/version': '加载项源码指纹（热重载用）',
+    'GET /admin': '本控制台',
+    'GET /api/features': '功能目录（本接口）',
+    'GET /api/ops': '最近的操作日志'
+}
+
+/** 把 ROUTES 的键转成控制台用的列表（未登记的也列出来）。 */
+function restCatalog() {
+    const skip = new Set(['GET /admin', 'GET /api/features', 'GET /api/ops', 'GET /favicon.ico'])
+    return Object.keys(ROUTES)
+        .filter((k) => !skip.has(k))
+        .map((k) => {
+            const [method, path] = k.split(' ')
+            return { method, path, desc: REST_DOC[k] || '' }
+        })
+}
+
+/**
+ * 读日志尾部，只挑「操作类」行。
+ *
+ * 为什么只挑这些：访问日志里 80% 是 /health 心跳，混进来根本看不清。
+ * 控制台要看的是 [op]（每个桥接操作及耗时）、[queue]（排队）、
+ * [bridge]（连接）、[client:…]（面板上报的异常）。
+ */
+function readOpsTail(n) {
+    if (!existsSync(LOG_FILE)) return []
+    try {
+        const all = readFileSync(LOG_FILE, 'utf8').split(/\r?\n/)
+        const picked = []
+        for (let i = all.length - 1; i >= 0 && picked.length < n; i--) {
+            const line = all[i]
+            if (!line) continue
+            if (/^\s*\[op\]|^\s*\[queue\]|\[bridge\]|\[client|\[fatal\]|⟵/.test(line)) {
+                picked.push(line.trim())
+            }
+        }
+        return picked.reverse()
+    } catch {
+        return []
+    }
+}
+
+/* ------------------------------------------------------------------ *
+ * HTTP API
+ * ------------------------------------------------------------------ */
+
+const JSON_HEADERS = { 'Content-Type': 'application/json; charset=utf-8' }
+
+/** 写 JSON 响应。 */
+function sendJson(res, status, body) {
+    const text = JSON.stringify(body, null, 2)
+    res.writeHead(status, {
+        ...JSON_HEADERS,
+        'Content-Length': Buffer.byteLength(text)
+    })
+    res.end(text)
+}
+
+/** 鉴权：token 为空时不校验（仅本机监听时可用）。 */
+function authorized(req) {
+    if (!CONFIG.token) return true
+    const h = req.headers['authorization'] || ''
+    const bearer = h.startsWith('Bearer ') ? h.slice(7) : ''
+    const xToken = req.headers['x-agent-token'] || ''
+    return bearer === CONFIG.token || xToken === CONFIG.token
+}
+
+/** 读取请求体 JSON。 */
+function readBody(req, limit = 2 * 1024 * 1024) {
+    return new Promise((resolve, reject) => {
+        const LIMIT = limit
+        let raw = ''
+        let tooLarge = false
+        req.on('data', (chunk) => {
+            /*
+             * 超限不要 destroy 请求。
+             *
+             * 以前超限直接 `req.destroy()`：连接被掐断，catch 里那条
+             * 「请求体过大」的 400 根本写不出去，客户端只看到 `fetch failed` ——
+             * 既不知道是大小问题，也不知道上限是多少，只会原样重试。
+             * 现在继续把剩余数据排空（不累积），等 end 后正常回一个 413。
+             */
+            if (tooLarge) return
+            raw += chunk
+            if (raw.length > LIMIT) {
+                tooLarge = true
+                raw = ''
+            }
+        })
+        req.on('end', () => {
+            if (tooLarge) {
+                const err = new Error(`请求体过大：上限 ${LIMIT / 1024 / 1024}MB。请拆成多次请求（例如分批 write_range）。`)
+                err.status = 413
+                return reject(err)
+            }
+            if (!raw) return resolve({})
+            try {
+                resolve(JSON.parse(raw))
+            } catch {
+                reject(new Error('请求体不是合法 JSON'))
+            }
+        })
+        req.on('error', reject)
+    })
+}
+
+/**
+ * 健康检查等元信息接口：直接返回顶层字段，不套 result 包装，
+ * 方便负载均衡/监控直接读取。
+ */
+const RAW_ROUTES = new Set(['GET /health', 'GET /status'])
+
+/**
+ * 免鉴权路由。
+ *
+ * 配置里本身就存着 token —— 如果读写配置也要 token，加载项就永远拿不到配置，
+ * 形成死锁。服务只监听本机，配置又落在用户可读写的目录，鉴权在这里没有实际收益。
+ */
+const AUTH_EXEMPT = new Set([
+    'GET /config', 'POST /config', 'POST /log',
+    'GET /api/sessions', 'POST /api/sessions',
+    'GET /api/checkpoints', 'POST /api/checkpoints'
+])
+
+/** 需要自行接管响应（流式）的路由。 */
+// 自行接管响应的路由：流式接口，以及需要直接吐静态文件的控制台页面
+// （非流式路由只会收到 (body, query)，拿不到 res）
+const STREAM_ROUTES = new Set(['POST /llm/chat', 'GET /admin'])
+
+/** 是否打印访问日志。 */
+const LOG_REQUESTS = process.env.WPS_AGENT_QUIET !== '1'
+
+/**
+ * 打印一行访问日志。
+ *
+ * 排查加载项是否被 WPS 加载时，这是唯一可靠的依据：
+ * WPS 启动时会请求 url+ribbon.xml，日志里能看到它到底拉了什么。
+ */
+function logRequest(req, res, ms) {
+    if (!LOG_REQUESTS) return
+    const ua = req.headers['user-agent'] || '-'
+    const shortUa = ua.includes('WPS') || ua.includes('Kingsoft') ? '[WPS]' : '     '
+    // 错误详情必须落到日志里：只记状态码时，400 到底是 Key 错还是上游拒绝根本分不清
+    const err = res._errMsg ? `  ⟵ ${res._errMsg}` : ''
+    console.log(
+        `  ${new Date().toISOString().slice(11, 19)} ${req.method} ${req.url} ` +
+        `-> ${res.statusCode} ${shortUa} ${ms}ms${err}`
+    )
+}
+
+/**
+ * API 路由表。
+ * 每个处理函数收到 (body, query) 并返回结果对象。
+ */
+const ROUTES = {
+    'GET /health': async () => ({
+        ok: true,
+        service: 'wps-sheet-agent',
+        pid: process.pid,
+        uptime: Math.round(process.uptime()),
+        startedAt: BOOT_AT,
+        clients: clients.size,
+        clientStates: [...clientState.values()],
+        version: '1.0.0'
+    }),
+
+    'GET /status': async () => ({
+        clients: clients.size,
+        clients_detail: [...clientState.values()],
+        // 会话条数：排查「对话没了」时先看这里，区分「没存」和「没读到」
+        sessions: sessionStoreInfo(DATA_DIR).files
+    }),
+
+    /** 读取区域值 */
+    'POST /api/read': async (body) => {
+        // address 可省略：省掉表示读当前工作表整张已用区域，与 Agent 侧一致
+        const { address, formula, maxRows, verify, offset, visibleOnly } = body || {}
+        return dispatch({
+            op: 'read',
+            params: { address, formula: !!formula, maxRows, verify: !!verify, offset, visibleOnly }
+        })
+    },
+
+    /** 写入值或公式 */
+    'POST /api/write': async (body) => {
+        const { address, value, formula, asText, createSheet, sheets, values, verify } = body || {}
+        if (!address) throw new Error('缺少参数 address')
+        return dispatch({
+            op: 'write',
+            params: {
+                address, value, formula: !!formula, asText: !!asText, createSheet: !!createSheet,
+                sheets: Array.isArray(sheets) && sheets.length ? sheets : undefined,
+                values: values && typeof values === 'object' && !Array.isArray(values) ? values : undefined,
+                verify: !!verify
+            }
+        })
+    },
+
+    /** 设置公式 */
+    'POST /api/formula': async (body) => {
+        const { address, formula } = body || {}
+        if (!address) throw new Error('缺少参数 address')
+        if (typeof formula !== 'string' || !formula) throw new Error('缺少参数 formula')
+        return dispatch({ op: 'set_formula', params: { address, formula } })
+    },
+
+    /** 批量填充公式 */
+    'POST /api/fill-formula': async (body) => {
+        const { address, template } = body || {}
+        if (!address) throw new Error('缺少参数 address')
+        if (!template) throw new Error('缺少参数 template')
+        return dispatch({ op: 'fill_formula', params: { address, template } })
+    },
+
+    /** 填数字序列 */
+    'POST /api/fill-series': async (body) => {
+        const { address, start, step, direction } = body || {}
+        if (!address) throw new Error('缺少参数 address')
+        return dispatch({ op: 'fill_series', params: { address, start, step, direction } })
+    },
+
+    /** 公式固化为值 */
+    'POST /api/paste-values': async (body) => {
+        const { address, to, createSheet, backup } = body || {}
+        if (!address) throw new Error('缺少参数 address')
+        return dispatch({ op: 'paste_values', params: { address, to, createSheet: !!createSheet, backup } })
+    },
+
+    /** 查找替换（只改值，跳过公式格） */
+    'POST /api/replace': async (body) => {
+        const { address, what, to, matchCase, wholeCell } = body || {}
+        if (!address) throw new Error('缺少参数 address')
+        if (what === undefined || what === '') throw new Error('缺少参数 what（要查找的内容）')
+        return dispatch({
+            op: 'replace',
+            params: { address, what, to: to ?? '', matchCase: !!matchCase, wholeCell: !!wholeCell }
+        })
+    },
+
+    /** 按列去重 */
+    'POST /api/dedupe': async (body) => {
+        const { address, columns, header, backup } = body || {}
+        if (!address) throw new Error('缺少参数 address')
+        return dispatch({ op: 'dedupe', params: { address, columns, header, backup } })
+    },
+
+    /** 按条件筛选导出到新表（源表不动） */
+    'POST /api/filter-to-sheet': async (body) => {
+        const { source, address, filter, target, columns, header, createSheet, backup } = body || {}
+        const src = source || address
+        if (!src) throw new Error('缺少参数 source')
+        if (!filter) throw new Error('缺少参数 filter（如 C2>=60）')
+        if (!target) throw new Error('缺少参数 target（如 筛选结果）')
+        return dispatch({
+            op: 'filter_to_sheet',
+            params: { source: src, filter, target, columns, header, createSheet, backup }
+        })
+    },
+
+    /** 自动筛选开关 */
+    'POST /api/filter': async (body) => {
+        const { address, on, field, criteria } = body || {}
+        if (!address) throw new Error('缺少参数 address')
+        return dispatch({ op: 'filter', params: { address, on: on !== false, field, criteria } })
+    },
+
+    /** 清空区域 */
+    'POST /api/clear': async (body) => {
+        const { address, formats } = body || {}
+        if (!address) throw new Error('缺少参数 address')
+        return dispatch({ op: 'clear', params: { address, formats: !!formats } })
+    },
+
+    /** 设置格式 */
+    'POST /api/format': async (body) => {
+        const { address, format } = body || {}
+        if (!address) throw new Error('缺少参数 address')
+        return dispatch({ op: 'format', params: { address, format: format || {} } })
+    },
+
+    /**
+     * 读格式（数字格式、对齐、合并区、列宽）。
+     *
+     * 只加了写没有读，harness 跑真机时 read_format 直接报
+     * 「sheetApi.readFormat is not a function」—— 面板里能用的工具，
+     * 绕开面板就不可用。格式类题目（日期列、百分比列）全靠它，
+     * 缺了这条，C 组测出来的结论不可信。
+     */
+    'POST /api/read-format': async (body) => {
+        const { address, book } = body || {}
+        if (!address) throw new Error('缺少参数 address')
+        return dispatch({ op: 'read_format', params: { address, book } })
+    },
+
+    /** 合并单元格 */
+    'POST /api/merge': async (body) => {
+        const { address, on } = body || {}
+        if (!address) throw new Error('缺少参数 address')
+        return dispatch({ op: 'merge', params: { address, on: on !== false } })
+    },
+
+    /** 列出工作表 */
+    'GET /api/sheets': async () => dispatch({ op: 'list_sheets', params: {} }),
+
+    /** 控制台页面（静态文件，直接从工程目录托管，不需要构建） */
+    'GET /admin': async (body, query, res) => {
+        // 用 serveStatic 复用缓存头/路径穿越拦截；找不到就退回提示
+        if (serveStatic(res, '/admin/index.html')) return
+        throw new Error('控制台页面缺失：admin/index.html')
+    },
+
+    /** 功能目录：Agent 工具 + REST 接口（控制台左侧列表） */
+    'GET /api/features': async () => ({
+        tools: await toolCatalog(),
+        rest: restCatalog(),
+        generatedAt: new Date().toISOString()
+    }),
+
+    /**
+     * 当前选区。
+     *
+     * 面板自己会读，这个接口是给外部脚本/调试用的：
+     * 「用户现在选的是哪一块」只有加载项知道，而 REST 是唯一的外部入口。
+     */
+    'POST /api/selection': async (body) => {
+        const { preview, maxRows } = body || {}
+        return dispatch({ op: 'selection', params: { preview: !!preview, maxRows } })
+    },
+
+    /** 最近的操作日志（控制台右侧实时面板） */
+    'GET /api/ops': async (body, query) => {
+        const n = Math.min(300, Math.max(10, Number(query && query.lines) || 60))
+        return { lines: readOpsTail(n) }
+    },
+
+    /** 工作簿结构文本（与面板 Agent 看到的「当前工作簿」完全一致） */
+    'POST /api/context': async () => dispatch({ op: 'context', params: {} }),
+
+    /** 管理工作表 */
+    'POST /api/sheet': async (body) => {
+        const { action, name, newName, activate, backup, confirm } = body || {}
+        if (!action) throw new Error('缺少参数 action')
+        return dispatch({ op: 'manage_sheet', params: { action, name, newName, activate, backup, confirm } })
+    },
+
+    /** 重算 */
+    'POST /api/recalculate': async (body) =>
+        dispatch({ op: 'recalculate', params: { full: !!(body || {}).full } }),
+
+    /** 列画像：去重值 + 频次 + 数值统计（统计类请求的正解） */
+    'POST /api/profile': async (body) => {
+        const { address, topN, header, exclude } = body || {}
+        return dispatch({ op: 'profile', params: { address, topN, header, exclude } })
+    },
+
+    /** 脏数据体检：与面板里 audit_range 同一实现 */
+    'POST /api/audit': async (body) => {
+        const { address, addresses, key, header, required } = body || {}
+        return dispatch({ op: 'audit_range', params: { address, addresses, key, header, required } })
+    },
+
+    /** 多表一站式分析：分组聚合 + 落块 + 回读，与面板里 analyze_sheet 同一实现 */
+    'POST /api/analyze': async (body) => {
+        const { sheets, address, header, groupBy, aggs, sortBy, sortDir, topN, out, outSheet, exclude, verify } = body || {}
+        if (!Array.isArray(sheets) || !sheets.length) throw new Error('缺少参数 sheets（表名数组）')
+        if (!groupBy) throw new Error('缺少参数 groupBy')
+        return dispatch({
+            op: 'analyze',
+            params: { sheets, address, header, groupBy, aggs, sortBy, sortDir, topN, out, outSheet, exclude, verify }
+        })
+    },
+
+    /** 已写块清单：会话压缩后找回「上一轮写到哪」 */
+    'POST /api/blocks': async (body) => {
+        const { book, sheet, limit, minutes } = body || {}
+        return dispatch({ op: 'blocks', params: { book, sheet, limit, minutes } })
+    },
+
+    /**
+     * 块登记簿落盘。
+     *
+     * 面板里的 localStorage 在 WPS 的 CEF 里不一定可用/可持久（file:// 源、
+     * 隐私模式、加载项换端口都会让它变空）。实测 21 个块只剩 2 条，
+     * 而那 2 条恰好是最后一次 reload 之后写的 —— 这就是「日志没持久化」。
+     * 这里在服务端再存一份 JSON，面板侧写块时顺手同步过来。
+     */
+    'POST /api/blocks/record': async (body) => {
+        const { book, entry } = body || {}
+        if (!book || !entry || !entry.sheet || !entry.address) throw new Error('缺少 book/entry')
+        const all = readBlockStore()
+        const key = String(book)
+        const list = Array.isArray(all[key]) ? all[key] : []
+        const id = `${entry.sheet}!${entry.address}`
+        const i = list.findIndex((x) => x && `${x.sheet}!${x.address}` === id)
+        if (i >= 0) list[i] = entry
+        else list.push(entry)
+        list.sort((a, b) => (b.at || 0) - (a.at || 0))
+        all[key] = list.slice(0, 200)
+        writeBlockStore(all)
+        return { saved: true, book: key, total: all[key].length }
+    },
+
+    /** 读回落盘的块清单（面板 list_blocks 会与本地合并） */
+    'POST /api/blocks/persisted': async (body) => {
+        const { book } = body || {}
+        const all = readBlockStore()
+        if (!book) return { books: Object.keys(all) }
+        /* book:"*" = 跨簿总览：一次返回所有簿的登记，每条带 book */
+        if (book === '*') {
+            const entries = []
+            for (const [k, list] of Object.entries(all)) {
+                for (const e of (Array.isArray(list) ? list : [])) entries.push({ ...e, book: k })
+            }
+            return { allBooks: true, total: entries.length, entries }
+        }
+        const key = Object.keys(all).find((k) => k === book) ||
+            Object.keys(all).find((k) => String(k).split(/[\\/]/).pop() === String(book).split(/[\\/]/).pop())
+        return { book: key || book, total: key ? all[key].length : 0, entries: key ? all[key] : [] }
+    },
+
+    /** 分组聚合：与面板里 profile_range 的 groupBy 分支同一实现 */
+    'POST /api/group-summary': async (body) => {
+        // addresses：多张同构表一次分组（REST 与工具 op 必须同一套入参）
+        const { address, addresses, groupBy, aggs, sortBy, sortDir, topN, header, exclude, asTable } = body || {}
+        return dispatch({
+            op: 'group_summary',
+            params: { address, addresses, groupBy, aggs, sortBy, sortDir, topN, header, exclude, asTable }
+        })
+    },
+
+    /** 文本型数字转真数值 */
+    'POST /api/coerce-numbers': async (body) => {
+        const { address, backup } = body || {}
+        if (!address) throw new Error('缺少参数 address')
+        return dispatch({ op: 'coerce_numbers', params: { address, backup } })
+    },
+
+    /** 备份表清理：默认只预览 */
+    'POST /api/cleanup-backups': async (body) => {
+        const { keep, dryRun, sheet } = body || {}
+        return dispatch({ op: 'cleanup_backups', params: { keep, dryRun, sheet } })
+    },
+
+    /** 表格概览 */
+    'POST /api/inspect': async (body) => {
+        const { address, maxRows } = body || {}
+        return dispatch({ op: 'inspect', params: { address, maxRows } })
+    },
+
+    /** 查找单元格 */
+    'POST /api/find': async (body) => {
+        const { address, what, max } = body || {}
+        if (!what) throw new Error('缺少参数 what')
+        return dispatch({ op: 'find', params: { address: address || 'A1', what, max } })
+    },
+
+    /** 排序 */
+    'POST /api/sort': async (body) => {
+        const { address, column, keys, order, header, native, backup } = body || {}
+        if (!address) throw new Error('缺少参数 address')
+        if (column === undefined && !(Array.isArray(keys) && keys.length)) {
+            throw new Error('缺少参数 column（或 keys）')
+        }
+        return dispatch({
+            op: 'sort',
+            params: { address, column, keys, order, header, native: !!native, backup }
+        })
+    },
+
+    /** 插入 / 删除整行整列 */
+    'POST /api/insert-delete': async (body) => {
+        const { address, action, axis, count, backup } = body || {}
+        if (!address) throw new Error('缺少参数 address')
+        if (!action) throw new Error('缺少参数 action（insert / delete）')
+        return dispatch({ op: 'shift', params: { address, action, axis, count, backup } })
+    },
+
+    /** 复制区域（可跨表） */
+    'POST /api/copy': async (body) => {
+        const { from, to, onlyValues, createSheet } = body || {}
+        if (!from) throw new Error('缺少参数 from')
+        if (!to) throw new Error('缺少参数 to')
+        return dispatch({ op: 'copy', params: { from, to, onlyValues: !!onlyValues, createSheet: !!createSheet } })
+    },
+
+    /** 自适应列宽 / 行高 */
+    'POST /api/autofit': async (body) => {
+        const { address, axis } = body || {}
+        if (!address) throw new Error('缺少参数 address')
+        return dispatch({ op: 'autofit', params: { address, axis: axis || 'col' } })
+    },
+
+    /** 冻结窗格 */
+    'POST /api/freeze': async (body) => {
+        const { target, sheet } = body || {}
+        return dispatch({ op: 'freeze', params: { target: target || 'row', sheet } })
+    },
+
+    /**
+     * 加载项环境诊断。
+     *
+     * 真机上的怪现象（整列读取 4 秒、删表弹框卡死、冻结跑错表）都取决于
+     * WPS 对象模型的实际能力，服务端和单元测试都看不到 —— 只能现场量。
+     */
+    'POST /api/probe': async () => dispatch({ op: 'probe', params: {} }, 30000),
+
+    /**
+     * 让加载项面板重新载入。
+     *
+     * 面板里的 ES 模块是向本服务按需拉取的，改完代码必须刷新页面才生效。
+     * 没有这个接口时，每次改完都得手动关掉任务窗格再点开。
+     */
+    'POST /api/reload': async () => dispatch({ op: 'reload', params: {} }, 5000),
+
+    /**
+     * 批量操作：把多个步骤串成一次调用。
+     *
+     * 与面板内的 batch 工具等价，只是这里由服务端串行转发。
+     * 任意一步失败默认即停，返回已完成的结果，避免半途而废还看不出进度。
+     */
+    'POST /api/batch': async (body) => {
+        const { operations, stopOnError } = body || {}
+        if (!Array.isArray(operations) || !operations.length) {
+            throw new Error('缺少参数 operations（非空数组）')
+        }
+        const results = []
+        for (let i = 0; i < operations.length; i++) {
+            const item = operations[i] || {}
+            const key = `${item.method || 'POST'} ${item.path || ''}`.trim()
+            const handler = ROUTES[key]
+            try {
+                if (!handler) throw new Error(`未知接口：${key}`)
+                results.push({ step: i + 1, path: key, ok: true, result: await handler(item.body || {}, item.query || {}) })
+            } catch (err) {
+                results.push({ step: i + 1, path: key, ok: false, error: String(err?.message || err) })
+                if (stopOnError !== false) {
+                    return { executed: results.length, total: operations.length, stopped: true, results }
+                }
+            }
+        }
+        return { executed: results.length, total: operations.length, stopped: false, results }
+    },
+
+    /** 数据范围探测 */
+    'POST /api/extent': async (body) => {
+        const { address } = body || {}
+        return dispatch({ op: 'locate_extent', params: { address: address || 'A1' } })
+    },
+
+    /**
+     * LLM 代理：加载项经由本服务转发到模型服务。
+     *
+     * 浏览器直连第三方 LLM 常因缺少 CORS 头而失败，
+     * 且 API Key 暴露在页面里也不理想。走代理两者都解决。
+     */
+    /**
+     * 加载项错误上报。
+     *
+     * 面板里的异常（工具执行失败、未捕获异常、模型调用失败）只发生在
+     * WPS 内嵌浏览器里，服务端原本完全看不见 —— 用户说「有 bug」时
+     * 只能靠猜。这条通道把真实错误写进同一份日志。
+     */
+    'POST /log': async (body) => {
+        const { level, source, message, detail } = body || {}
+        const msg = String(message || '').replace(/\s+/g, ' ').slice(0, 400)
+        if (!msg) throw new Error('缺少参数 message')
+
+        const lv = String(level || 'error').toLowerCase().slice(0, 8)
+        const src = String(source || 'panel').slice(0, 40)
+        let extra = ''
+        if (detail !== undefined && detail !== null) {
+            const text = typeof detail === 'string' ? detail : JSON.stringify(detail)
+            extra = ` | ${String(text).replace(/\s+/g, ' ').slice(0, 700)}`
+        }
+
+        /*
+         * 面板里的工具是本地执行（不经 WebSocket），服务端看不到它们的耗时。
+         * 面板会以 level=op / source=tool 上报，这里原样打成 [op] 行 ——
+         * 这样控制台的「实时操作日志」和外部 API 的调用记录是同一种格式，
+         * 排查「卡在工具还是卡在模型」时不用分两套看。
+         */
+        if (lv === 'op' && src === 'tool') {
+            console.log(`[op] ${msg}  (panel)`)
+        } else {
+            console.log(`  [client:${lv}] ${src} — ${msg}${extra}`)
+        }
+        return { logged: true }
+    },
+
+    /** 读取持久化配置：面板启动时自动载入，用户不必重填。 */
+    'GET /config': async () => readUserConfig(),
+
+    /**
+     * 加载项源码指纹。
+     *
+     * 面板每 5 秒比一次：变了就自动 reload。否则改完代码必须手动关掉任务窗格
+     * 再打开才生效，真机调试时极易误判成「改了没用」。
+     */
+    'GET /api/version': async () => ({ version: addonVersion() }),
+
+    /** 保存配置到磁盘。 */
+    'POST /config': async (body) => {
+        writeUserConfig(body && typeof body === 'object' ? body : {})
+        return { saved: true, file: USER_CONFIG_FILE }
+    },
+
+    /* ---------------- 会话 ---------------- */
+
+    /**
+     * 会话列表；带 id 时返回单个会话的完整内容。
+     *
+     * 列表只读索引（一个 JSON），不扫目录、不解析每个会话文件 ——
+     * 会话攒到几十个以后，逐文件读会让面板打开明显变卡。
+     */
+    'GET /api/sessions': async (_body, query) => {
+        const id = String(query?.id || '')
+        if (id) {
+            const s = sessions.get(id)
+            if (!s) throw new Error(`会话不存在：${id}`)
+            return s
+        }
+        return { ...sessions.list(), info: sessionStoreInfo(DATA_DIR) }
+    },
+
+    /**
+     * 会话写入入口。
+     *
+     * 用 action 而不是拆成多个路径，是因为面板的桥接与外部调用都能用同一个
+     * 端点，减少「这个动作走哪个接口」的记忆负担。所有动作都返回最新索引，
+     * 面板不必再取一次列表。
+     */
+    'POST /api/sessions': async (body) => {
+        const { action, id, title, archived, session } = body || {}
+        const act = String(action || 'save').toLowerCase()
+
+        if (act === 'save') {
+            const payload = session || body?.data
+            if (!payload || typeof payload !== 'object') throw new Error('缺少参数 session')
+            const meta = sessions.save(payload)
+            return { saved: true, session: meta, list: sessions.list() }
+        }
+
+        if (act === 'archive' || act === 'unarchive') {
+            if (!id) throw new Error('缺少参数 id')
+            const meta = sessions.archive(id, act === 'archive' ? true : !!archived)
+            return { archived: meta.archived, session: meta, list: sessions.list() }
+        }
+
+        if (act === 'rename') {
+            if (!id) throw new Error('缺少参数 id')
+            if (!title) throw new Error('缺少参数 title')
+            const meta = sessions.rename(id, title)
+            return { session: meta, list: sessions.list() }
+        }
+
+        if (act === 'delete') {
+            if (!id) throw new Error('缺少参数 id')
+            const out = sessions.remove(id)
+            return { ...out, list: sessions.list() }
+        }
+
+        if (act === 'active') {
+            const out = sessions.setActive(id || '')
+            return { ...out, list: sessions.list() }
+        }
+
+        if (act === 'purge-archived') {
+            const out = sessions.purgeArchived()
+            return { ...out, list: sessions.list() }
+        }
+
+        throw new Error(`未知的会话操作：${act}（可用 save / archive / unarchive / rename / delete / active / purge-archived）`)
+    },
+
+    /* ---------------- 存档中心（检查点） ---------------- */
+
+    /** 检查点列表或单个快照全文。 */
+    'GET /api/checkpoints': async (_body, query) => {
+        const id = String(query?.id || '')
+        if (id) {
+            const cp = checkpoints.get(id)
+            if (!cp) throw new Error(`存档不存在：${id}`)
+            return cp
+        }
+        return { ...checkpoints.list(query?.doc || ''), info: checkpointStoreInfo(DATA_DIR) }
+    },
+
+    /** 检查点写入入口（save / update / delete / clear）。 */
+    'POST /api/checkpoints': async (body) => {
+        const { action, id, label, writes, pinned, doc, keepPinned, checkpoint } = body || {}
+        const act = String(action || 'save').toLowerCase()
+
+        if (act === 'save') {
+            const payload = checkpoint || body?.data
+            if (!payload || typeof payload !== 'object') throw new Error('缺少参数 checkpoint')
+            const meta = checkpoints.save(payload)
+            return { saved: true, checkpoint: meta, list: checkpoints.list(meta.doc || doc || '') }
+        }
+
+        if (act === 'update') {
+            if (!id) throw new Error('缺少参数 id')
+            const patch = {}
+            if (label !== undefined) patch.label = label
+            if (writes !== undefined) patch.writes = writes
+            if (pinned !== undefined) patch.pinned = pinned
+            const meta = checkpoints.update(id, patch)
+            return { checkpoint: meta, list: checkpoints.list(meta.doc || doc || '') }
+        }
+
+        if (act === 'delete') {
+            if (!id) throw new Error('缺少参数 id')
+            const out = checkpoints.remove(id)
+            return { ...out, list: checkpoints.list(doc || '') }
+        }
+
+        if (act === 'clear') {
+            const out = checkpoints.clear({ doc: doc || '', keepPinned: keepPinned !== false })
+            return { ...out, list: checkpoints.list(doc || '') }
+        }
+
+        throw new Error(`未知的存档操作：${act}（可用 save / update / delete / clear）`)
+    },
+
+    /**
+     * LLM 代理：把浏览器请求转发到 OpenAI 兼容端点。
+     *
+     * 存在的意义：多数模型服务不开放 CORS，加载项直连必被拦。
+     *
+     * ⚠ 这里**必须**用 res 参数写 HTTP 响应。历史上这里写成了
+     *   `const res = await fetch(...)`，把 HTTP 响应对象遮蔽掉，
+     *   随后对 fetch 的 Response 调 writeHead → TypeError → 每次都 400。
+     */
+    'POST /llm/chat': async (body, _query, res) => {
+        const { baseUrl, apiKey, model, messages, tools, temperature, maxTokens, stream } = body || {}
+        if (!baseUrl) throw new Error('缺少参数 baseUrl')
+        if (!apiKey) throw new Error('缺少参数 apiKey')
+        if (!Array.isArray(messages) || !messages.length) throw new Error('缺少参数 messages')
+
+        const endpoint = `${String(baseUrl).replace(/\/+$/, '')}/chat/completions`
+        const payload = {
+            model: model || 'gpt-4o-mini',
+            messages,
+            temperature: temperature ?? 0.2,
+            max_tokens: maxTokens ?? 16384,
+            stream: !!stream
+        }
+        if (payload.stream && body.stream_options && typeof body.stream_options === 'object') {
+            payload.stream_options = body.stream_options
+        }
+        if (tools && tools.length) {
+            payload.tools = tools
+            payload.tool_choice = 'auto'
+        }
+
+        /*
+         * OpenCode 网关要求 x-opencode-session，缺了就是 400 MissingSessionID。
+         * 只对它的域名发这个头：别的兼容端点（OpenAI / 各家 MaaS）不需要，
+         * 多送一个自定义头虽然通常没事，但没必要给自己加变量。
+         */
+        const headers = {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${apiKey}`
+        }
+        const opencodeHost = /(^|\.)opencode\.ai$/i.test((() => {
+            try { return new URL(endpoint).hostname } catch { return '' }
+        })())
+        if (opencodeHost || body.session) {
+            headers['x-opencode-session'] = String(body.session || '') || LLM_SESSION_ID
+        }
+
+        const upstream = await fetch(endpoint, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify(payload)
+        })
+
+        if (!upstream.ok) {
+            const text = await upstream.text().catch(() => '')
+            throw new Error(`LLM 请求失败（${upstream.status}）：${text.slice(0, 500)}`)
+        }
+
+        // 流式：上游 SSE 原样透传
+        if (stream && upstream.body) {
+            res.writeHead(200, {
+                'Content-Type': 'text/event-stream; charset=utf-8',
+                'Cache-Control': 'no-cache',
+                Connection: 'keep-alive',
+                'X-Accel-Buffering': 'no'
+            })
+            const reader = upstream.body.getReader()
+            try {
+                while (true) {
+                    const { value, done } = await reader.read()
+                    if (done) break
+                    res.write(Buffer.from(value))
+                }
+            } finally {
+                res.end()
+            }
+            return { streamed: true }
+        }
+
+        // 非流式：上游 JSON 原样返回
+        const data = await upstream.json()
+        sendJson(res, 200, data)
+        return { proxied: true }
+    }
+}
+
+/** 静态资源 MIME 类型。 */
+const MIME = {
+    '.html': 'text/html; charset=utf-8',
+    '.js': 'text/javascript; charset=utf-8',
+    '.mjs': 'text/javascript; charset=utf-8',
+    '.css': 'text/css; charset=utf-8',
+    '.svg': 'image/svg+xml',
+    '.png': 'image/png',
+    '.jpg': 'image/jpeg',
+    '.json': 'application/json; charset=utf-8',
+    '.xml': 'application/xml; charset=utf-8'
+}
+
+/**
+ * 托管加载项静态资源。
+ *
+ * WPS 加载项若以 file:// 加载，会因同源策略无法 import ES 模块、也无法建立
+ * WebSocket 连接。因此这里用 http:// 提供资源，让加载项与 API 同源。
+ *
+ * @param {object} res 响应对象
+ * @param {string} pathname 请求路径
+ * @returns {boolean} 是否已处理该请求
+ */
+function serveStatic(res, pathname) {
+    const SRC_ROOT = join(__dirname, '..')
+    if (!existsSync(ADDON_ROOT) && !existsSync(SRC_ROOT)) return false
+
+    // 归一化并阻断路径穿越
+    let rel = normalize(pathname).replace(/\\/g, '/')
+    if (rel.includes('..')) return false
+    if (rel === '/' || rel === '') rel = '/index.html'
+
+    /**
+     * 加载项的业务模块（/src/**）优先从工程源码目录取。
+     *
+     * 为什么：以前只从 dist 托管，改完 src/ 必须 npm run build 才生效 ——
+     * 于是面板一直跑着旧代码，「修好了但现象还在」，真机调试时特别误导人
+     * （bridge.js 明明加了新操作，加载项却报「未支持的操作」）。
+     * dist 里的副本仍可用作兜底，打包产物不受影响。
+     */
+    const candidates = []
+    if (rel.startsWith('/src/') || rel.startsWith('/admin/')) candidates.push(join(SRC_ROOT, rel))
+    candidates.push(join(ADDON_ROOT, rel))
+
+    let filePath = ''
+    for (const p of candidates) {
+        if (existsSync(p) && statSync(p).isFile()) { filePath = p; break }
+    }
+    if (!filePath) {
+        // 目录则回落到 index.html
+        for (const p of candidates) {
+            if (existsSync(p) && statSync(p).isDirectory()) {
+                const idx = join(p, 'index.html')
+                if (existsSync(idx)) { filePath = idx; break }
+            }
+        }
+    }
+    if (!filePath) return false
+
+    const buf = readFileSync(filePath)
+    res.writeHead(200, {
+        'Content-Type': MIME[extname(filePath).toLowerCase()] || 'application/octet-stream',
+        'Content-Length': buf.length,
+        'Cache-Control': 'no-cache'
+    })
+    res.end(buf)
+    return true
+}
+
+/**
+ * 统一请求处理。
+ */
+async function handleRequest(req, res) {
+    const started = Date.now()
+    res.on('finish', () => logRequest(req, res, Date.now() - started))
+
+    const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`)
+    const pathname = url.pathname.replace(/\/+$/, '') || '/'
+    const key = `${req.method} ${pathname}`
+
+    // CORS（本地调试方便）
+    res.setHeader('Access-Control-Allow-Origin', '*')
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Agent-Token')
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
+
+    if (req.method === 'OPTIONS') {
+        res.writeHead(204)
+        res.end()
+        return
+    }
+
+    // 浏览器/WPS 会主动请求 favicon，没这个文件是常态，不必留 404 噪音
+    if (pathname === '/favicon.ico') {
+        res.writeHead(204)
+        res.end()
+        return
+    }
+
+    const handler = ROUTES[key]
+    if (!handler) {
+        // API 未命中时，尝试作为静态资源响应（加载项入口）
+        if (req.method === 'GET' && serveStatic(res, pathname)) return
+        sendJson(res, 404, {
+            error: `未知接口：${key}`,
+            available: Object.keys(ROUTES)
+        })
+        return
+    }
+
+    if (!AUTH_EXEMPT.has(key) && !authorized(req)) {
+        sendJson(res, 401, { error: '未授权：请提供正确的 Bearer Token' })
+        return
+    }
+
+    try {
+        const bodyLimit = key === 'POST /api/checkpoints' ? 16 * 1024 * 1024 : 2 * 1024 * 1024
+        const body = req.method === 'POST' ? await readBody(req, bodyLimit) : {}
+        const query = Object.fromEntries(url.searchParams.entries())
+
+        // 流式接口（如 LLM 代理）自行写入响应
+        if (STREAM_ROUTES.has(key)) {
+            await handler(body, query, res)
+            return
+        }
+
+        const result = await handler(body, query)
+        // 元信息接口直接返回顶层字段，其它接口统一包一层 result
+        if (RAW_ROUTES.has(key)) {
+            sendJson(res, 200, result)
+        } else {
+            sendJson(res, 200, { ok: true, result })
+        }
+    } catch (err) {
+        const message = String(err?.message || err)
+        // 记到 res 上，由 finish 事件带进访问日志
+        res._errMsg = message.replace(/\s+/g, ' ').slice(0, 400)
+        if (res.headersSent) {
+            res.end()
+            return
+        }
+        sendJson(res, err?.status || 400, { ok: false, error: message })
+    }
+}
+
+/* ------------------------------------------------------------------ *
+ * 启动
+ * ------------------------------------------------------------------ */
+
+export function startServer(opt = {}) {
+    const port = opt.port ?? CONFIG.port
+    const host = opt.host ?? CONFIG.host
+
+    /*
+     * 是否占「生产 pid 槽位」。
+     *
+     * e2e 会另起一个服务（8898 端口）跑完全流程，它同样会走到这段 listen 回调。
+     * 以前它也会把 pid 写进 agent-server.pid —— 测试进程退出后文件里留下一个
+     * 死 pid，daemon status 显示「Server: 7332 / Alive: no」，而 daemon stop
+     * 会照着这个 pid 去杀：万一被系统复用过，就是误杀一个毫不相干的进程。
+     */
+    const writePid = opt.pidFile !== false && process.env.WPS_AGENT_NO_PID !== '1'
+
+    const server = http.createServer(handleRequest)
+    const wss = new WebSocketServer({ server, path: '/bridge' })
+
+    wss.on('connection', (ws, req) => {
+        // 校验 token（若配置了）
+        if (CONFIG.token) {
+            const url = new URL(req.url, 'http://localhost')
+            const t = url.searchParams.get('token')
+            const h = req.headers['authorization'] || ''
+            const bearer = h.startsWith('Bearer ') ? h.slice(7) : ''
+            if (t !== CONFIG.token && bearer !== CONFIG.token) {
+                ws.close(4001, 'unauthorized')
+                return
+            }
+        }
+
+        clients.add(ws)
+        const cid = randomUUID().slice(0, 8)
+        clientState.set(cid, { id: cid, connectedAt: Date.now(), busy: false })
+        console.log(`[bridge] Addon connected: ${cid} (${clients.size} total)`)
+
+        ws.on('message', (raw) => {
+            let msg
+            try {
+                msg = JSON.parse(raw.toString())
+            } catch {
+                return
+            }
+            if (msg.id && pending.has(msg.id)) {
+                const p = pending.get(msg.id)
+                pending.delete(msg.id)
+                clearTimeout(p.timer)
+                if (msg.error) p.reject(new Error(msg.error))
+                else p.resolve(msg.result)
+            } else if (msg.type === 'hello') {
+                const st = clientState.get(cid)
+                if (st) {
+                    st.document = msg.document
+                    st.sheets = msg.sheets
+                }
+            }
+        })
+
+        ws.on('close', () => {
+            clients.delete(ws)
+            clientState.delete(cid)
+            console.log(`[bridge] Addon disconnected: ${cid} (${clients.size} left)`)
+            // 断开时让所有等待中的请求失败，而不是干等超时
+            for (const [, p] of pending) {
+                clearTimeout(p.timer)
+                p.reject(new Error('加载项连接已断开'))
+            }
+            pending.clear()
+        })
+
+        ws.on('error', () => { /* close 事件会处理清理 */ })
+    })
+
+    /**
+     * 全局异常兜底。
+     *
+     * 线程里抛出的未捕获异常默认会**直接杀掉进程** —— 表现为服务「无声消失」，
+     * 日志里连一行错误都没有，排查时只能靠猜。这里改成记日志后继续跑：
+     * 单个请求出错不该带走整个服务；真卡死了还有 watchdog 兜底重启。
+     */
+    process.on('uncaughtException', (err) => {
+        console.error(`[fatal] uncaughtException: ${err?.stack || err}`)
+    })
+    process.on('unhandledRejection', (reason) => {
+        console.error(`[fatal] unhandledRejection: ${reason?.stack || reason}`)
+    })
+    process.on('exit', (code) => {
+        console.log(`[server] exiting, code=${code}, uptime=${Math.round(process.uptime())}s`)
+    })
+    for (const sig of ['SIGTERM', 'SIGINT']) {
+        process.on(sig, () => {
+            console.log(`[server] received ${sig}, shutting down`)
+            server.close(() => process.exit(0))
+            setTimeout(() => process.exit(0), 500)
+        })
+    }
+
+    /**
+     * 确保「有人在看门」。
+     *
+     * 自愈不能只靠看门狗单向看住 server：看门狗自己被杀掉时，服务就永久失去
+     * 兜底（真机上正是这样：进程无声消失，之后没人再拉起它）。
+     * 所以反过来让 server 也盯一眼看门狗 —— 它没了就把它重新拉起来。
+     * 两者互为保险，只要有一个活着，服务最终一定会自愈。
+     *
+     * 计划任务装不上（标准用户被拒）时，这条就是唯一的自愈来源。
+     */
+    const SUP_PID = SUP_PID_FILE
+    let guardSpawns = 0
+    let guardFails = 0
+    let lastGuardTry = 0
+
+    function pidAlive(pid) {
+        if (!pid || pid <= 0) return false
+        try {
+            process.kill(pid, 0)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    function ensureGuardian() {
+        if (existsSync(STOP_FLAG)) return   // 用户主动停止，别再复活
+        if (!existsSync(LOG_DIR)) return    // 不是标准安装路径，不自作主张
+
+        let pid = 0
+        try {
+            pid = Number(readFileSync(SUP_PID, 'utf8').trim()) || 0
+        } catch {
+            pid = 0
+        }
+        if (pidAlive(pid)) {
+            guardSpawns = 0   // 已经在跑：重置配额，下次真掉了还能拉
+            guardFails = 0
+            lastGuardTry = 0
+            return
+        }
+
+        /*
+         * 拉起失败会重试，而不是一次不成就放弃。
+         *
+         * 真机观察：同一个 spawn 调用有时成功、有时子进程秒退（exit code 5 =
+         * 拒绝访问，多与安全软件/会话隔离有关）。早期给它设了「5 次就收手」，
+         * 结果连续几次碰上失败就永久失去自愈能力 —— 宁可慢一点，也不要停。
+         */
+        if (guardFails >= 5 && Date.now() - lastGuardTry < 60000) return   // 连败后退到每分钟一次
+        lastGuardTry = Date.now()
+        try {
+            const out = openSync(LOG_FILE, 'a')
+            // stderr 单独留档：真机出现过「拉起了但一行日志都没有」的哑死
+            let errFd = out
+            try { errFd = openSync(join(LOG_DIR, 'agent-spawn.err.log'), 'a') } catch { errFd = out }
+            const child = spawn(process.execPath, [join(__dirname, 'watchdog.js'), '--port', String(CONFIG.port)], {
+                detached: true,
+                stdio: ['ignore', out, errFd],
+                windowsHide: true,
+                cwd: PROJECT_ROOT
+            })
+            child.unref()
+            // 同 watchdog：Windows 上必须等 'spawn' 之后再关句柄，
+            // 否则子进程可能因继承不到 stdio 而秒退（exit code=5）。
+            child.on('spawn', () => {
+                try { closeSync(out) } catch { /* ignore */ }
+                if (errFd !== out) {
+                    try { closeSync(errFd) } catch { /* ignore */ }
+                }
+            })
+            child.on('error', () => {
+                try { closeSync(out) } catch { /* ignore */ }
+                if (errFd !== out) {
+                    try { closeSync(errFd) } catch { /* ignore */ }
+                }
+            })
+            guardSpawns++
+            console.log(`[guard] watchdog was missing — restarted (pid ${child.pid})`)
+            // 2.5 秒后复核：子进程若是秒退，立刻计一次失败（下一轮照常重试）
+            setTimeout(() => {
+                if (!pidAlive(child.pid)) {
+                    guardFails++
+                    console.warn(`[guard] watchdog pid ${child.pid} exited immediately (fail #${guardFails}) — will retry`)
+                } else {
+                    guardFails = 0
+                }
+            }, 2500).unref()
+        } catch (e) {
+            guardFails++
+            console.warn(`[guard] failed to restart watchdog: ${e.message}`)
+        }
+    }
+
+    setInterval(ensureGuardian, 20000).unref()
+
+    /**
+     * 端口被占时要「安静地退出」，而不是反复重启。
+     *
+     * 真机日志里出现过 19 次连锁重启：端口已被另一个实例占着，本进程 listen
+     * 抛 EADDRINUSE → uncaughtException 兜底记一行 → 事件循环空了自然退出 →
+     * 看门狗以为挂了又拉起，循环往复。日志被刷满，真正的问题反而看不见。
+     */
+    server.on('error', (err) => {
+        if (err && err.code === 'EADDRINUSE') {
+            console.error(`[server] port ${port} is already in use — another instance is serving; exiting`)
+            process.exit(0)
+        }
+        console.error(`[fatal] server error: ${err?.stack || err}`)
+    })
+
+    server.listen(port, host, () => {
+        // 把自己写进 PID 文件：独立启动（非看门狗）时 daemon status/stop 也能找到它。
+        // 看门狗会覆盖成子进程 pid，两处写的都是"真正在干活的 server"，语义一致。
+        try {
+            if (writePid && existsSync(LOG_DIR)) {
+                // 原子写：先写 .tmp 再改名。直接覆盖时，另一个进程可能正读到
+                // 半截内容（真机上出现过 pid 文件里只有 "144" 这种残值，
+                // 导致 daemon stop 杀掉一个毫不相干的进程）。
+                const target = PID_FILE
+                const tmp = `${target}.tmp`
+                writeFileSync(tmp, String(process.pid), 'utf8')
+                renameSync(tmp, target)
+            }
+        } catch { /* 无权限就算了 */ }
+
+        const addonOk = existsSync(ADDON_ROOT)
+        console.log('==============================================')
+        console.log('  WPS Sheet Agent - Local Service')
+        console.log('==============================================')
+        console.log(`  URL       : http://${host}:${port}`)
+        console.log(`  Addon     : http://${host}:${port}/  ${addonOk ? '' : '(not built - run npm run build)'}`)
+        console.log(`  Console   : http://${host}:${port}/admin  (功能目录 / 实时操作日志)`)
+        console.log(`  Bridge    : ws://${host}:${port}/bridge`)
+        console.log(`  Auth      : ${CONFIG.token ? 'enabled (Bearer Token)' : 'disabled (localhost only)'}`)
+        console.log('----------------------------------------------')
+        console.log('  Endpoints : GET  /health | /status | /api/sheets')
+        console.log('  Table ops : POST /api/read | /api/write | /api/formula')
+        console.log('              POST /api/fill-formula | /api/clear | /api/format')
+        console.log('              POST /api/merge | /api/recalculate | /api/inspect')
+        console.log('              POST /api/find | /api/extent | /api/sheet')
+        console.log('  LLM proxy : POST /llm/chat')
+        console.log('==============================================')
+        if (!addonOk) {
+            console.log('  [hint] dist not found. Run: npm run build')
+        }
+    })
+
+    return { server, wss }
+}
+
+/** 读取可选的配置文件（server/config.json），支持免命令行传参。 */
+function loadConfigFile() {
+    const p = join(__dirname, 'config.json')
+    if (!existsSync(p)) return
+    try {
+        const raw = JSON.parse(readFileSync(p, 'utf8'))
+        if (raw.port) CONFIG.port = Number(raw.port)
+        if (raw.host) CONFIG.host = raw.host
+        if (raw.token) CONFIG.token = raw.token
+        console.log('[config] Loaded server/config.json')
+    } catch (e) {
+        console.warn('[config] Failed to read server/config.json:', e.message)
+    }
+}
+
+loadConfigFile()
+
+// 直接运行时启动服务
+if (process.argv[1] && process.argv[1].endsWith('server.js')) {
+    startServer()
+}

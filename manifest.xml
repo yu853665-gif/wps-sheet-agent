@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<JsPlugin>
+  <ApiVersion>1.0.0</ApiVersion>
+  <Name>WpsSheetAgent</Name>
+  <Description>WPS 表格内置 Agent：对话式操作表格公式，支持对外 REST API 调用</Description>
+  <Functions>
+    <Uri>/functions.json</Uri>
+    <Namespace>WpsSheetAgent</Namespace>
+  </Functions>
+</JsPlugin>

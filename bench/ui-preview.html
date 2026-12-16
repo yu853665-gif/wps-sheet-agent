@@ -1,0 +1,260 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="utf-8">
+    <title>任务窗格 视觉预览</title>
+    <!--
+      设计用预览页：不参与构建，也不被 WPS 加载。
+      把 taskpane.css 在最窄（300px）与常见（360px）两种宽度下同时摊开，
+      用来核对正文排版、表格、代码块、过程卡片这些「消息内容」长什么样。
+    -->
+    <link rel="stylesheet" href="../src/ui/taskpane.css">
+    <style>
+        html, body { height: 100%; }
+        body { background: var(--bg); }
+        .pane { height: 100vh; display: flex; flex-direction: column; background: var(--bg); }
+        .pane .chat { flex: 1 1 auto; }
+    </style>
+</head>
+<body>
+<div class="pane" id="pane"></div>
+
+<script type="module">
+import { mdRender } from '../src/ui/md.js'
+import { traceMetaText, traceTitle, traceDotClass, traceSealedOpen } from '../src/ui/trace.js'
+
+// ?css=xxx.css 换个样式表（例如按深色变量生成的那份），只用于设计核对
+const cssParam = new URLSearchParams(location.search).get('css')
+if (cssParam) document.querySelector('link[rel=stylesheet]').href = cssParam
+
+const ANSWER = `## 先说结论
+
+**汇总表里少了「思政」这一张**，所以 3 个数字都对不上。
+
+| 指标 | 汇总 | 五张分表合计 | 差额 |
+| --- | ---: | ---: | ---: |
+| 就业人数 | 287 | 293 | -6 |
+| 升学人数 | 96 | 99 | -3 |
+| 待就业 | 41 | 44 | -3 |
+
+- 分表 \`B14\` 是各自的合计行，汇总用的是 \`SUM(行管!B14,环工!B14,…)\`
+- 漏掉的是 \`思政!B14 = 6\`
+
+要补齐的话，把汇总格改成：
+
+\`\`\`js
+=SUM(行管!B14,环工!B14,应化!B14,计科!B14,法学!B14,思政!B14)
+\`\`\`
+
+> 提醒：改完用 \`recheck\` 再跑一次，别只看这一处。`
+
+const USER_TEXT = '帮我核对一下汇总表的人数，跟分表加起来对不上'
+
+function msg(role, html) {
+    return `<div class="msg ${role}"><div class="bubble">${html}</div></div>`
+}
+
+function processCard(name, sum, ok, ms) {
+    return `<div class="msg process"><details><summary>` +
+        `<span class="${ok ? 'ok' : 'err'}">${ok ? '✓' : '✗'}</span>` +
+        `<span class="tname">${name}</span>` +
+        `<span class="tsum">${sum}</span>` +
+        `<span class="el">${ms}</span></summary>` +
+        `<div class="proc-body"><div class="proc-row"><span class="k">结果</span>` +
+        `<code>address=汇总!B4:D4  written={rows:1,cols:3}  verified=true</code></div></div>` +
+        `</details></div>`
+}
+
+function thinkBlock() {
+    return `<div class="msg think"><details><summary><span class="spin"></span>` +
+        `<span class="think-live">正在思考… · 8.2s · 412 字</span></summary>` +
+        `<div class="think-body">先看汇总表的结构，再看每张分表的合计行位置。\n汇总 B4:D4 引用了五张表，但工作簿里有六张业务表。</div></details></div>`
+}
+
+/**
+ * 过程容器：一段连续的过程折成一行。
+ * 结构必须与 taskpane.js 的 makeTraceGroup 一致，否则预览看不出真实效果。
+ */
+function traceGroup(items, state) {
+    // 文案与折叠判定都来自 trace.js —— 预览和真实面板必须是同一份逻辑
+    const open = traceSealedOpen(state.fails)
+    return `<div class="trace-group"><details${open ? ' open' : ''}>` +
+        `<summary><span class="${traceDotClass(state)}"></span>` +
+        `<span class="tg-title">${traceTitle(state)}</span>` +
+        `<span class="tg-meta">${traceMetaText(state)}</span></summary>` +
+        `<div class="tg-body">${items.join('')}</div></details></div>`
+}
+
+/**
+ * 执行中断卡：结构与 taskpane.js 的 renderRunRecovery 一致。
+ * 失败步数、最后一步、时间、以及「接着做」按钮。
+ */
+function recoveryCard(steps, bad, last, when) {
+    return `<div class="msg recovery"><div class="recover-card">` +
+        `<div class="recover-h"><span class="recover-dot"></span>上次执行中断</div>` +
+        `<div class="recover-b">${steps} 步已执行（` +
+        (bad ? `<b class="bad">${bad} 步失败</b>` : '全部成功') +
+        `），最后一步是 <code>${last}</code>${when ? ` · ${when}` : ''}。</div>` +
+        `<div class="recover-note">改动已经写进表格；当时「打算做什么」没有保存。` +
+        `接着做之前会先读一遍确认现状，不会照旧计划硬改。</div>` +
+        `<button class="btn primary recover-btn" type="button" data-act="resume">接着做</button>` +
+        `</div></div>`
+}
+
+function shell(target) {
+    target.classList.add('busy')
+    target.innerHTML = `
+      <header class="topbar">
+        <div class="brand">
+          <span class="brand-mark">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none">
+              <rect x="3" y="4.5" width="18" height="15" rx="3" stroke="currentColor" stroke-width="1.7"/>
+              <path d="M3 9.6h18M8.6 9.6v9.9M14.2 9.6v9.9" stroke="currentColor" stroke-width="1.1" opacity=".38"/>
+              <path d="M5.6 13.1h1.4M11 15.7h3.4" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>
+            </svg>
+          </span>
+          <span class="brand-name">表格 Agent</span>
+        </div>
+        <div class="topbar-right">
+          <span class="ctx">38.2K/100K</span>
+          <span class="model-tag">deepseek-chat</span>
+          <span class="link-state ok">已连接</span>
+          <button class="icon-btn" title="设置">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none"><circle cx="12" cy="12" r="3.2" stroke="currentColor" stroke-width="1.6"/><path d="M19.4 13.4a7.6 7.6 0 0 0 0-2.8l1.7-1.2-1.8-3.1-2 .7a7.4 7.4 0 0 0-2.4-1.4L14.5 3h-3.5l-.4 2.6c-.9.3-1.7.8-2.4 1.4l-2-.7-1.8 3.1 1.7 1.2a7.6 7.6 0 0 0 0 2.8l-1.7 1.2 1.8 3.1 2-.7c.7.6 1.5 1.1 2.4 1.4l.4 2.6h3.5l.4-2.6c.9-.3 1.7-.8 2.4-1.4l2 .7 1.8-3.1-1.7-1.2Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/></svg>
+          </button>
+        </div>
+      </header>
+      <div class="docbar">
+        <button class="doc-main"><span class="dot ok"></span><span class="doc-name">2026届就业.xlsx</span>
+          <span class="doc-sep">·</span><span class="sess-name">核对汇总人数</span>
+          <span class="sess-caret"><svg viewBox="0 0 10 10" width="8" height="8" fill="none"><path d="M2 3.8 5 6.8l3-3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+        </button>
+        <span class="sess-meta">4 个会话</span>
+        <button class="icon-btn"><svg viewBox="0 0 24 24" width="14" height="14" fill="none"><path d="M12 5.5v13M5.5 12h13" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg></button>
+      </div>
+      <div class="activity"></div>
+      <main class="chat" id="chat"></main>
+      <div class="tools show">
+        <div class="tool-line round-sep">— 第 3 轮 —</div>
+        <div class="tool-line"><span class="ok">✓</span> reconcile(汇总!B4:D4, 5 表)<span class="el">118ms</span></div>
+        <div class="tool-line"><span class="ok">✓</span> read_range(思政!A13:B14)<span class="el">42ms</span></div>
+      </div>
+      <footer class="composer">
+        <div class="sel-chip"><span class="sel-ico">▣</span><span class="sel-text">汇总!B4:D4 · 3 行 3 列</span><button class="sel-x">×</button></div>
+        <div class="composer-box">
+          <textarea rows="1" placeholder="说说要在表里做什么…">把思政也算进去</textarea>
+          <div class="composer-actions">
+            <span class="kbd-hint">Enter 发送 · Shift+Enter 换行</span>
+            <button class="btn primary send"><span>发送</span><svg viewBox="0 0 24 24" width="13" height="13" fill="none"><path d="M12 19V5M6.5 10.5 12 5l5.5 5.5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+          </div>
+        </div>
+      </footer>`
+
+    const chat = target.querySelector('#chat')
+    /*
+     * ?seg=tail 只画后半段（失败的容器）。失败态默认是展开的，
+     * 它叠在长正文下面看不清 —— 核对这一处时单独看。
+     */
+    const seg = new URLSearchParams(location.search).get('seg')
+    if (seg === 'live') {
+        // 进行中 + 步数很多：验证「时间线限高滚动」，而不是把结论顶到两屏之外
+        const many = []
+        for (let i = 1; i <= 18; i++) {
+            many.push(processCard(i % 5 === 0 ? 'write_range' : 'read_range',
+                `行管!A${i * 10}:G${i * 10 + 9}`, i % 7 !== 0, `${18 + i}ms`))
+        }
+        chat.innerHTML =
+            msg('user', '把六个专业的表都过一遍，找出对不上的地方') +
+            traceGroup(
+                [thinkBlock(), ...many],
+                { steps: 18, thinks: 1, seconds: 42.6, compact: true }
+            )
+        // 进行中：标题说明当前动作，点是蓝的
+        const g = chat.querySelector('.trace-group')
+        g.querySelector('.tg-title').textContent = traceTitle({ live: true, lastTool: 'write_range' })
+        g.querySelector('.tg-dot').className = traceDotClass({ live: true })
+        g.querySelector('details').open = true
+        return
+    }
+    if (seg === 'recover') {
+        chat.innerHTML =
+            msg('user', '把六个专业的表都过一遍，找出对不上的地方') +
+            msg('assistant', mdRender('先看一遍汇总表，再逐张对分表的合计行。')) +
+            traceGroup(
+                [processCard('read_range', '汇总!A1:D6', true, '31ms'),
+                 processCard('read_range', '行管!A1:G244', true, '52ms'),
+                 processCard('write_range', '汇总!B4:D4', false, '74ms')],
+                { steps: 3, thinks: 0, seconds: 1.6, fails: 1 }
+            ) +
+            recoveryCard(9, 1, 'write_range 汇总!B4:D4', '12:03')
+        return
+    }
+    if (seg === 'tail') {
+        chat.innerHTML =
+            msg('user', '把公式写进去') +
+            msg('assistant', mdRender('写完了，但有一处回读不一致，先看下面这张卡。')) +
+            traceGroup(
+                [processCard('write_range', '汇总!B4:D4', false, '74ms')],
+                { steps: 1, seconds: 0.074, fails: 1 }
+            )
+        chat.querySelectorAll('.msg.think .spin').forEach((n) => n.remove())
+        return
+    }
+    chat.innerHTML =
+        msg('user', USER_TEXT) +
+        // 中间叙述：给人看的过程反馈，留在对话流里，不进容器
+        msg('assistant', mdRender('先看一遍汇总表的结构，再把六张分表的合计行对一遍。')) +
+        traceGroup(
+            [thinkBlock(),
+             processCard('read_range', '汇总!A1:D6', true, '31ms'),
+             processCard('profile_range', '行管!A1:G244', true, '58ms'),
+             processCard('reconcile', '汇总!B4:D4', true, '96ms')],
+            { steps: 3, thinks: 1, seconds: 1.8 }
+        ) +
+        msg('assistant', mdRender(ANSWER)) +
+        msg('user', '把公式写进去') +
+        msg('assistant', mdRender('写完了，但有一处回读不一致，先看下面这张卡。')) +
+        traceGroup(
+            [processCard('write_range', '汇总!B4:D4', false, '74ms')],
+            { steps: 1, seconds: 0.074, fails: 1 }
+        )
+    // 收尾：等待中的思考块不该继续转
+    chat.querySelectorAll('.msg.think .spin').forEach((n) => n.remove())
+}
+
+const pane = document.getElementById('pane')
+shell(pane)
+// ?only=1：只留正文，用来单独看排版（顶栏、输入区都收起来）
+if (new URLSearchParams(location.search).has('only')) {
+    pane.querySelector('.topbar')?.remove()
+    pane.querySelector('.docbar')?.remove()
+    pane.querySelector('.composer')?.remove()
+    pane.querySelector('.tools')?.remove()
+}
+
+if (new URLSearchParams(location.search).has('empty')) {
+    pane.classList.remove('busy')
+    location.hash = ''
+    // 空会话：把对话区换成欢迎页，工具日志与选区一起收起来
+    const chat = pane.querySelector('#chat')
+    pane.querySelector('.tools')?.remove()
+    pane.querySelector('.sel-chip')?.remove()
+    import('../src/ui/md.js').then(() => {
+        // 直接重建欢迎页，结构与 taskpane.js 的 renderWelcome 保持一致
+        chat.innerHTML = `<div class="welcome">
+          <div class="welcome-mark">${pane.querySelector('.brand-mark').innerHTML}</div>
+          <h1>表格 Agent</h1>
+          <p class="welcome-sub">先看清，再动手。读表、改表、核对数字，都在这一个对话框里完成。</p>
+          <div class="qa-grid">
+            <button class="qa" style="--i:0"><span class="qa-ico"><svg viewBox="0 0 24 24" width="14" height="14" fill="none"><circle cx="10.5" cy="10.5" r="5.6" stroke="currentColor" stroke-width="1.7"/><path d="m15 15 4.2 4.2" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg></span><span class="qa-t">看看这张表</span><span class="qa-d">读表头、认类型、标出可疑数据</span><span class="qa-n">01</span><span class="qa-go">→</span></button>
+            <button class="qa" style="--i:1"><span class="qa-ico"><svg viewBox="0 0 24 24" width="14" height="14" fill="none"><path d="M6 5.5h6M6 12h5M6 18.5h6" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><path d="M17.5 8.5 14 16" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg></span><span class="qa-t">写一个公式</span><span class="qa-d">写入后立刻回读核对</span><span class="qa-n">02</span><span class="qa-go">→</span></button>
+            <button class="qa" style="--i:2"><span class="qa-ico"><svg viewBox="0 0 24 24" width="14" height="14" fill="none"><path d="M12 4.5v10m0 0-3.8-3.8M12 14.5l3.8-3.8" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/><path d="M5 19.5h14" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg></span><span class="qa-t">整列填充</span><span class="qa-d">按行套用同一个写法</span><span class="qa-n">03</span><span class="qa-go">→</span></button>
+            <button class="qa" style="--i:3"><span class="qa-ico"><svg viewBox="0 0 24 24" width="14" height="14" fill="none"><rect x="3.5" y="4" width="7.5" height="6.5" rx="1.6" stroke="currentColor" stroke-width="1.6"/><rect x="13" y="13.5" width="7.5" height="6.5" rx="1.6" stroke="currentColor" stroke-width="1.6"/><path d="M11 7.2h3.2a2 2 0 0 1 2 2v4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg></span><span class="qa-t">汇总到新表</span><span class="qa-d">分组统计，结果落到表里</span><span class="qa-n">04</span><span class="qa-go">→</span></button>
+          </div>
+          <p class="welcome-foot">选中单元格后再提问，会自动带上选区地址</p>
+        </div>`
+    })
+}
+</script>
+</body>
+</html>
