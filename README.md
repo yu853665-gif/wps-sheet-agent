@@ -1,64 +1,118 @@
 # WPS 表格 Agent（WpsSheetAgent）
 
-一个**直接插入 WPS 表格**的加载项：内置 AI 助手，用自然语言直接改公式、填表格、做统计；
-同时对外暴露 **REST API**，任何程序都能调用它操作当前打开的表格。
+[![WPS Office](https://img.shields.io/badge/WPS%20Office-JSAPI%20Add--in-2563EB)](#快速开始)
+[![Node.js](https://img.shields.io/badge/Node.js-18%2B-16A34A)](#快速开始)
+[![Tests](https://img.shields.io/badge/Automated%20Tests-1183%20Passing-0F7B57)](#测试与验证)
+[![Context Budget](https://img.shields.io/badge/Context%20Budget-%3C100K%20KV--Cache%20Friendly-7C3AED)](#上下文控制)
 
-与其它 Office AI 插件不同，它强调**上下文可控**：初始上下文（系统提示 + 工具定义 + 技能）
-稳定压在 **100K token 以内**，技能按需加载，不会因为技能库膨胀而吃掉上下文。
+一个**直接运行在 WPS 表格任务窗格内**的 AI Agent 加载项：用自然语言直接读写单元格、批量填充公式、多表对账、脏数据体检与格式排版；同时对外暴露 **REST API**，任何外部脚本或其它 Agent 都能直接操作当前打开的 WPS 工作簿。
 
 ---
 
-## 架构
+## 核心特性
+
+- **40 个专业表格工具**：覆盖区域读写、公式批量填充（`{row}` 占位与回读校验）、分组聚合与跨表/跨簿汇总（`profile_range` / `analyze_sheet`）、脏数据体检（`audit_range`）、公式血缘与静态检查（`trace_formula` / `lint_range`）、多表对账（`reconcile`）与 `batch` 事务回滚。
+- **三层安全护栏**：
+  - **Chat 只读模式**：UI 切换 + 提示词约束 + 工具层 `EREADONLY` 硬拦截，放心问答分析、绝不误改原表。
+  - **存档中心 & 时间点回退**：首次改表前自动落盘检查点（含值、公式、轻量数字格式与合并区；超 5 万格自动降级局部快照），支持 Diff 预览与一键回退（回退前自动再存一份防反悔快照）。
+  - **高危操作二次确认**：删表、清空区域、排序、去重、插删行列等破坏性操作弹窗确认后再执行。
+- **KV-Cache 友好的上下文压缩引擎**：
+  - 静态系统前缀 + 会话单调工具集 + 动态上下文尾部注入，大幅提升 DeepSeek / OpenAI 兼容网关的提示词缓存命中率；
+  - 80% → 58% **滞回批量压缩**、真实 `prompt_tokens` 动态校准、参数级读去重（区分公式/分页/可见行）、活跃技能 LRU 淘汰，以及顶栏浮层一键 **AI 摘要压缩 / 极速裁剪**。
+- **全链路过程可视化与性能监控**：
+  - 推理模型思考链按轮分块流式输出并自动跟滚；
+  - 实时统计并展示每次/累计 **输入 Token、缓存命中率、新增 Prefill (`+N`)、输出 Token 与平均输出速度（tok/s）**；
+  - 顶栏支持**快捷切换模型**（最近使用 + 主流服务商预设 + 自定义输入）。
+- **多会话持久化 & 离线预览**：
+  - 会话、操作纪要与结构化摘要由本地服务落盘保存，重开 WPS 或切换工作簿不丢失；
+  - 内置 `wps-mock.js` 模拟层，脱离 WPS 也能在浏览器里通过 `npm run dev` 直接预览和调试 UI。
+
+---
+
+## 架构与目录
 
 ```
    你 / 外部程序 / 其它 Agent
             │
             │  ① 对话（任务窗格内的 Agent 面板）
             ▼
-   ┌──────────────────────────────────────┐
-   │  WPS 加载项（运行在 WPS 进程内）      │
-   │   ├─ Agent 循环（function calling）   │
-   │   ├─ 上下文预算管理（<100K）          │
-   │   ├─ 技能按需加载                     │
-   │   └─ 表格操作层（JSAPI）             │
-   └──────────────────────────────────────┘
+   ┌────────────────────────────────────────────────┐
+   │  WPS 加载项（运行在 WPS 进程内 / 浏览器 Mock） │
+   │   ├─ Agent 引擎（agent.js / budget.js / skills）│
+   │   ├─ 工具与只读护栏（tools.js / calc.js）       │
+   │   ├─ 表格内核 8 模块（src/core/sheet/*）        │
+   │   └─ 任务窗格 UI（timeline / archive / modals） │
+   └────────────────────────────────────────────────┘
             ▲                    ▲
             │ ② WebSocket 桥接   │ ③ HTTP 托管 + LLM 代理
             │                    │
-   ┌────────┴────────────────────┴─────────┐
-   │  本地服务（Node，127.0.0.1:8787）     │
-   │   ├─ REST API（给外部程序调）          │
-   │   ├─ 静态托管（加载项页面）            │
-   │   └─ LLM 代理（绕开浏览器 CORS）       │
-   └──────────────────────────────────────┘
+   ┌────────┴────────────────────┴──────────────────┐
+   │  本地服务（Node，127.0.0.1:8787）              │
+   │   ├─ REST API（给外部程序调用）                 │
+   │   ├─ 静态托管（加载项页面 + /admin 控制台）     │
+   │   ├─ 会话与存档中心存储（sessions / checkpoints）│
+   │   └─ LLM 代理（绕开浏览器 CORS）                │
+   └────────────────────────────────────────────────┘
 ```
 
-**为什么需要本地服务？** 只有运行在 WPS 进程内的代码才能操作当前打开的文档，
-所以「对外 API」必须有一层转发。
+**为什么需要本地服务？** 只有运行在 WPS 进程内的代码才能操作当前打开的文档，所以对外 REST API 必须有一层 WebSocket 转发；同时通过 `http://127.0.0.1:8787/` 同源托管加载项页面，可彻底绕开 `file://` 下的 ES 模块与 CORS 限制。
 
-**为什么加载项也由服务托管？** WPS 离线插件以 `file://` 加载资源，
-而浏览器同源策略会拦截 `file://` 下的 ES 模块 `import`，也会拒绝 WebSocket
-连接（origin 为 `null`）。让加载项从 `http://127.0.0.1:8787/` 加载后，
-它与 API 服务同源，两个问题一次解决。
+<details>
+<summary>项目核心目录一览</summary>
 
-**一个端口搞定**：REST API、加载项页面、WebSocket 桥接、LLM 代理全在同一服务内。
+```text
+wps-sheet-agent/
+├─ src/core/
+│  ├─ agent.js            # Agent 主循环、滞回压缩、技能 LRU、语义折叠
+│  ├─ budget.js           # 上下文预算账本、prompt_tokens 校准、成对裁剪
+│  ├─ tools.js            # 40 个表格工具定义、参数校验、只读/高危判定
+│  ├─ llm.js              # OpenAI 兼容流式/非流式客户端与指标统计
+│  ├─ sheet.js            # 表格操作门面（向下聚合 sheet/* 8 个无环模块）
+│  ├─ sheet/              # base / read / formula / write / audit / transform / analyze / checkpoint
+│  ├─ wps-mock.js         # 离线浏览器预览与演示工作簿模拟层
+│  └─ config.js / session.js / checkpoints.js / bridge.js / skills.js
+├─ src/ui/
+│  ├─ taskpane.{html,css,js}  # 任务窗格主界面（顶栏切模型、上下文预算浮层、Chat/Agent 切换）
+│  ├─ timeline.js         # 思考/过程/正文时间线状态机
+│  ├─ archive-modal.js    # 存档中心（Diff 预览、时间点回退、表内备份管理）
+│  ├─ session-modal.js / settings-modal.js / metrics-ui.js / md.js / ribbon.js
+├─ server/
+│  ├─ server.js           # HTTP 托管 + WS 桥接 + REST API + LLM 代理
+│  ├─ sessions.js / checkpoints.js / daemon.js / register.js / install-task.js
+│  └─ selftest.js / verify.js / fakewps.js
+└─ pack-release.py        # 一键打包精简交付包 / 完整开发包
+```
+
+</details>
 
 ---
 
 ## 快速开始
 
+### 环境要求
+
+- **Windows 10/11** + **WPS Office 表格**
+- **Node.js 18+**（运行本地服务与构建）
+
 ### 一键启动（推荐）
 
-双击 `start.bat`，或执行：
+首次使用先安装依赖并注册加载项（或直接双击 `install.bat`）：
 
 ```bash
+npm install
 npm start
 ```
 
-它会依次完成：启动本地服务（后台常驻，脱离终端）→ 更新 WPS 注册信息 → 打开 WPS 表格。
+也可以直接双击 `start.bat`。它会自动完成：**启动后台本地服务 → 注册 WPS 加载项 → 打开 WPS 表格**。打开后在顶部功能区点击 **「表格 Agent」→「打开 Agent 面板」** 即可使用。
 
-> **服务必须常驻**。加载项页面由本地服务提供，服务不在则 WPS 拉不到资源，
-> 功能区不会出现页签。用 `npm run daemon:status` 随时确认状态。
+> **服务必须常驻**。加载项页面由本地服务（默认 `127.0.0.1:8787`）提供，服务未运行时 WPS 无法加载页签。可随时用 `npm run daemon:status` 查看状态，或双击 `setup-task.bat` 配置开机自启。
+
+### 无 WPS 离线预览 UI（开发 / macOS / ARM64 调试）
+
+```bash
+npm run dev
+# 浏览器打开 http://localhost:3889/src/ui/taskpane.html（自动启用内置演示工作簿）
+```
 
 <details>
 <summary>手动步骤</summary>
@@ -121,37 +175,42 @@ node server/server.js --port 9000 --token my-secret-token
 
 ### 配置模型
 
-面板右上角 ⚙。**只需选服务商 + 填 Key**，其余会自动带出：
+点击面板右上角 ⚙ 打开设置，**选择服务商预设 + 填写 API Key** 即可（也支持在顶栏点击模型名快速切换最近使用的模型与预设）：
 
 | 项 | 说明 | 示例 |
 |---|---|---|
-| 服务商 | 下拉选择，自动填好 Base URL 与模型 | DeepSeek / OpenAI / 智谱 / 通义 / Moonshot / SiliconFlow / 自定义 |
-| API Key | 服务商密钥 | `sk-...` |
-| API Base URL | 兼容端点（选服务商后自动填） | `https://api.deepseek.com/v1` |
-| 模型 | 模型名（选服务商后自动填） | `deepseek-chat` |
-| API 服务地址 | 留空即自动同源 | 默认留空即可 |
-| 桥接 Token | 与 server 端一致 | `my-secret-token` |
-| 上下文上限 | token 上限 | `100000` |
+| 服务商 | 下拉选择，自动带出 Base URL 与默认模型 | OpenCode / DeepSeek / OpenAI / 智谱 / 通义 / Moonshot / SiliconFlow / 自定义 |
+| API Key | 服务商密钥 | `sk-...` / `oc_sk_...` |
+| API Base URL | OpenAI 兼容端点 | `https://api.deepseek.com/v1` |
+| 模型 | 模型名 | `deepseek-chat` / `deepseek-v4.1-flash` |
+| 上下文上限 | token 上限（默认 80% 触发滞回压缩回 58%） | `100000` |
+| 高危操作确认 | 删表/清空/排序/去重等是否弹窗二次确认 | 默认开启 |
 
-字段改动**即时自动保存**，不用点保存。点「测试连接」可直接验证 Key 与模型是否可用。
+配置自动持久化在 `%APPDATA%\kingsoft\wps\jsaddons\agent-config.json`（不进入 Git 仓库），重开 WPS 或切换工作簿无需重填。点击「测试连接」可即时验证 Key 与模型是否可用。
 
-**配置存在哪、为什么不会再丢**：
+---
 
-```
-%APPDATA%\kingsoft\wps\jsaddons\agent-config.json
-```
+## 测试与验证
 
-面板启动时从本地服务读这份文件，所以重开 WPS、换文档、换表格都不需要重填。
-本地 `localStorage` 作为离线缓存，服务没起时也能用。
-
-> API Key 明文存在本机该文件与浏览器存储中。个人单机使用是合理取舍，
-> 多人共用同一台机器时请留意。
-
-### 打包发布
+项目内置完整的离线自动化测试套件（不依赖真机 WPS，基于 `fakewps.js` 模拟宿主）：
 
 ```bash
-npx wpsjs build            # 离线包
-npx wpsjs publish          # 在线发布
+npm test              # 运行全部核心套件（selftest 637 + e2e 175 + verify 361 + ui-timeline 10 = 1183 项）
+npm run test:unit     # 核心内核、工具、预算与压缩单元测试
+npm run test:e2e      # 端到端 HTTP/WS/会话/高危确认集成测试
+npm run test:verify   # 静态与模块契约校验
+npm run test:ui       # 时间线流式状态机与 DOM 顺序校验
+```
+
+---
+
+## 打包与 Release 发布
+
+```bash
+npm run build         # Vite 构建（目标 chrome80，输出到 dist/）
+npm run pack:release  # 调用 pack-release.py 生成精简用户交付包 -> release/wps-sheet-agent-<日期>.zip
+python pack-release.py --full  # 生成完整源码开发包（含 tests/ 与 bench/）
+npx wpsjs publish     # WPS 官方加载项在线发布打包
 ```
 
 ---
