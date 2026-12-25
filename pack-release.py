@@ -10,15 +10,15 @@
   python pack-release.py --full   # 完整开发包 -> release/wps-sheet-agent-<日期>-full.zip
 """
 import argparse
+import json
 import os
 import zipfile
-from datetime import datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 NAME = "wps-sheet-agent"
 
-BASE_EXCLUDE_DIRS = {"node_modules", ".pre-slim", "backup", ".git", "release", "__pycache__"}
+BASE_EXCLUDE_DIRS = {"node_modules", ".pre-slim", "backup", ".git", "release", "__pycache__", "sessions", "checkpoints"}
 DEV_EXCLUDE_DIRS = {"tests", "bench", "scripts", "types", ".vscode", ".idea"}
 DEV_ROOT_FILES = {"pack-release.py"}
 DEV_REL_FILES = {
@@ -50,11 +50,12 @@ def main():
     parser.add_argument("--full", action="store_true", help="Include dev tests and benchmarks")
     args = parser.parse_args()
 
-    stamp = datetime.now().strftime("%Y%m%d")
+    pkg = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))
+    version = pkg.get("version", "0.0.0")
     out_dir = ROOT / "release"
     out_dir.mkdir(exist_ok=True)
     suffix = "-full" if args.full else ""
-    out = out_dir / f"{NAME}-{stamp}{suffix}.zip"
+    out = out_dir / f"{NAME}-v{version}{suffix}.zip"
 
     files = []
     ex_dirs = BASE_EXCLUDE_DIRS if args.full else (BASE_EXCLUDE_DIRS | DEV_EXCLUDE_DIRS)

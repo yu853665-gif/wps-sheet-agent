@@ -627,7 +627,7 @@ const ROUTES = {
             wpsConnected: clientsFor('wps').length,
             clientStates: [...clientState.values()],
             checkpoints: checkpoints.list().counts,
-            version: '1.0.0'
+            version: '1.0.1'
         }
     },
 

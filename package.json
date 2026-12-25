@@ -1,6 +1,6 @@
 {
   "name": "wps-sheet-agent",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "WPS 表格内置 Agent 加载项：对话式操作表格公式，并对外提供 REST API",
   "license": "MIT",
   "private": true,
