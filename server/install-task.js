@@ -32,10 +32,11 @@
  */
 
 import { spawn, spawnSync } from 'node:child_process'
-import { writeFileSync, readFileSync, mkdirSync, existsSync, unlinkSync, openSync, closeSync } from 'node:fs'
+import { writeFileSync, mkdirSync, existsSync, unlinkSync, openSync, closeSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { LOG_DIR, LOG_FILE, SUP_PID_FILE, STOP_FLAG, resolvePort } from './paths.js'
+import { readPid, isPidAlive as pidAlive, healthOk as checkPortHealth } from './utils.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const ROOT = join(__dirname, '..')
@@ -95,36 +96,7 @@ function currentUser() {
     return dom && usr ? `${dom}\\${usr}` : usr
 }
 
-function pidAlive(pid) {
-    if (!pid) return false
-    try {
-        process.kill(pid, 0)
-        return true
-    } catch {
-        return false
-    }
-}
-
-function readPid(file) {
-    try {
-        const p = Number(readFileSync(file, 'utf8').trim())
-        return p > 0 ? p : 0
-    } catch {
-        return 0
-    }
-}
-
-async function healthOk(timeout = 2000) {
-    try {
-        const res = await fetch(`http://127.0.0.1:${PORT}/health`, {
-            signal: AbortSignal.timeout(timeout)
-        })
-        return res.ok
-    } catch {
-        return false
-    }
-}
-
+const healthOk = (timeout = 2000) => checkPortHealth(PORT, timeout)
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
 /* ------------------------------------------------------------------ *
@@ -223,7 +195,7 @@ function writeXml(xml) {
  * ⚠ 硬性约束：**这个文件必须是纯 ASCII**。
  *
  * Windows Script Host 读 .vbs 用的是系统 ANSI 代码页（中文系统 = GBK），
- * 不是 UTF-8。早期版本把含中文的绝对路径（用户名「橙子来咯」）写进 VBS，
+ * 不是 UTF-8。早期版本把含中文的绝对路径（如含中文的 Windows 用户名）写进 VBS，
  * 又用 utf8 落盘，于是开机时脚本被按 GBK 解释，中文路径变成乱码，
  * 第 7 行 CurrentDirectory 找不到目录 → 弹出
  * 「Windows Script Host：系统找不到指定的路径。错误 80070003」。

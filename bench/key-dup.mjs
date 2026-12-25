@@ -56,7 +56,7 @@ for (let i = 1; i <= 32; i++) {
 /* 3 条重复：同一人录两遍，备注写着重复录入 */
 for (const k of [3, 17, 24]) {
     const dup = [...rows[k]]
-    dup[5] = Number((dup[5] + 0.05).toFixed(2))
+    dup[5] = Number((Number(dup[5]) + 0.05).toFixed(2))
     dup[6] = '重复录入'
     rows.push(dup)
 }

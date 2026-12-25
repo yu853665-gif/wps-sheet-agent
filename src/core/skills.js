@@ -1,8 +1,10 @@
 /**
  * skills.js —— 技能库（按需加载）
  *
- * 设计目标：技能上下文不宜过多。每个技能只在命中关键词时才注入系统提示，
- * 且单个技能正文有长度上限。这样初始上下文保持精简。
+ * 设计目标：
+ *  1. 技能只在命中明确任务关键词时注入，避免「专业/标题/规范」这类宽泛词把无关排版指南塞进上下文；
+ *  2. 每个提及特定工具的技能声明 requiresTools，由 Agent 在注入前核验工具确已加载，
+ *     杜绝「提示教了某工具、但函数清单里没有」的脱节问题。
  */
 
 /** 单个技能正文的字符上限，防止某个技能吃掉过多预算。 */
@@ -10,160 +12,209 @@ const SKILL_MAX_CHARS = 1200
 
 /**
  * 技能定义。
- * keywords 命中任一即视为相关；正文为该技能的最小必要指导。
+ * keywords 命中任一即视为相关；requiresTools 列出正文依赖的工具（全部在当前会话工具清单中才注入）。
  */
 export const SKILLS = [
     {
         id: 'formula-basic',
         title: '公式基础写法',
         keywords: ['公式', 'formula', '求和', 'sum', '平均', 'average', '计数', 'count', '乘积'],
-        body: `公式以 "=" 开头，例如 =SUM(A1:A10)、=AVERAGE(B2:B20)、=COUNT(C1:C50)。
-引用其它工作表：=Sheet2!A1。跨表带引号（表名含空格时必须）：='销售 明细'!B2。
-绝对引用：$A$1。相对引用 A1。混合引用 $A1 / A$1。
-常用函数：SUM SUMIF SUMIFS COUNT COUNTA COUNTIF AVERAGE IF IFERROR VLOOKUP INDEX MATCH
-TEXT ROUND MIN MAX CONCAT LEFT RIGHT MID TODAY NOW YEAR MONTH DAY IFNA。`
+        body: `公式以 "=" 开头，函数名与逗号用半角英文，文本参数必须加双引号。
+跨表：=Sheet2!A1；表名含空格用单引号：='销售 明细'!B2。绝对引用 $A$1、混合 $A1 / A$1。
+常用：SUM/SUMIF(S)/SUMPRODUCT/COUNT(A/IF/S)/AVERAGE(IF)/IF(S)/IFERROR/VLOOKUP/INDEX+MATCH/ROUND/RANK/TEXT/LEFT/RIGHT/MID。`
     },
     {
         id: 'formula-lookup',
         title: '查找与匹配',
         keywords: ['查找', 'vlookup', 'index', 'match', '匹配', '关联', 'join', '对照'],
-        body: `VLOOKUP(查找值, 区域, 返回列序号, FALSE) —— 第四参数务必写 FALSE 做精确匹配。
-INDEX(区域, 行号, 列号) 配 MATCH(查找值, 区域, 0) 可替代 VLOOKUP 且更灵活，支持反向查找。
-查不到时用 IFERROR(VLOOKUP(...), "未找到") 兜底，避免 #N/A 污染表格。
-跨表匹配时区域需绝对引用。`
+        body: `VLOOKUP(查找值, 区域, 列序号, FALSE) —— 第四参数务必写 FALSE 做精确匹配，查找区域用绝对引用（如 $A$2:$D$100）。
+反向查找用 INDEX(返回列, MATCH(查找值, 查找列, 0))；查不到用 IFERROR(..., "未找到") 兜底。
+按主键拼结果行时别手写多列（易同行错位），用 VLOOKUP/INDEX+MATCH 按主键取，写完抽查一行。`
     },
     {
         id: 'sort-rank',
         title: '排序与排名',
-        keywords: ['排序', 'sort', '排名', '名次', '榜', '升序', '降序', 'rank', 'top'],
-        body: `排序三步走，别直接对公式表下手：
-1) paste_values 固化（公式→值）。动态公式表排序会打乱 LARGE/SMALL 的 k 序，行与名次互相错位。
-2) sort_range 排序，多键写成 keys:[{column:"G",order:"desc"},{column:"A",order:"asc"}]。
-   它是稳定排序：主键并列的行保持原序，回报里的 tiedRows 就是并列行数。
-3) fill_series 写名次列（1、2、3…），不要用 =ROW()-1，后者会被后续删行带偏。
-为什么不要用 LARGE+MATCH 造排名表：MATCH 遇重复值只返回第一个匹配行，
-并列的行会互相抢同一位置，一部分行被丢掉、一部分被重复取。
-表格内名次用 =RANK.EQ(D2,$D$2:$D$100)（并列同名次）或 =RANK.EQ(...)+COUNTIF(...)（并列跳号）。`
+        keywords: ['排序', 'sort', '排名', '名次', '榜单', '升序', '降序', 'rank', 'top10'],
+        requiresTools: ['sort_range', 'paste_values', 'fill_series'],
+        body: `第一步直接走工具流（勿把数据读进大脑手排！放入 batch({transaction:true}) 会自动升级全量事务回滚）：
+1) paste_values({ address:"源表!A1:E7", to:"新表!A1", createSheet:true }) 一次把公式固化为静态值并复制到新表（不动原表）；
+2) sort_range({ address:"新表!A1:E7", column:"E", order:"desc" }) 稳定排序（多键用 keys:[{column,order}]）；
+3) write_range 写名次表头 + fill_series({ address:"新表!F2:F7", start:1, step:1 }) 填名次（比 =ROW()-1 更稳；动态名次用 =RANK.EQ(D2,$D$2:$D$100)）。`
     },
     {
         id: 'formula-agg',
         title: '条件聚合与统计',
-        keywords: ['统计', '汇总', '分组', '透视', '求平均', 'sumifs', 'countifs', '分类'],
-        body: `单条件用 SUMIF/COUNTIF；多条件用 SUMIFS/COUNTIFS/AVERAGEIFS。
-SUMIFS(求和区域, 条件区域1, 条件1, 条件区域2, 条件2, ...)
-条件区域与求和区域必须同尺寸。条件文本含通配符时用 * 匹配，例如 "*已签收*"。
-按分类统计优先 SUMIFS + 下拉列表，而不是手工透视表。`
+        keywords: ['统计', '汇总', '分组', '求平均', 'sumifs', 'countifs', '分类汇总'],
+        requiresTools: ['profile_range'],
+        body: `写进表内的条件汇总：单条件 SUMIF/COUNTIF，多条件 SUMIFS/COUNTIFS/AVERAGEIFS（条件区与求和区尺寸须一致，通配符用 *）。
+只需查数或出汇总表时优先 profile_range（支持 groupBy、where、aggs 含 avg/wavg/countif/sumif/avgif），多张同构表直接传 addresses:[...]。`
     },
     {
         id: 'range-ops',
         title: '批量区域与填充',
-        keywords: ['填充', '批量', '区域', 'range', '整列', '整行', '下拉', '序列'],
-        body: `区域地址写法：A1、A1:B10、A:A（整列）、1:1（整行）。
-批量填充公式用 fillFormula，模板里 {row} 代表当前行号、{col} 代表列号、{rowAbs} 为 $行。
-例：填充 C2:C100 用 "=A{row}*B{row}"，即 C2 写成 =A2*B2 并向下填充。
-写入二维数组时按行列对应填充。`
+        keywords: ['填充', '批量', '整列', '整行', '下拉', '序列', 'fill_formula'],
+        requiresTools: ['fill_formula'],
+        body: `批量填公式用 fill_formula：传首行公式 =A2*B2 到 C2:C100 会自动逐行递增（write_range 原样写入、不递增）。
+占位符：{row}=当前行号、{cell}=当前完整地址（如 F2，本行本列直接用它）、{colLetter}=仅列字母（不含行号，后必须接行号或 $，如 =Sheet1!{colLetter}$2:{colLetter}$100）。
+多行多列写入一律传二维数组。`
     },
     {
         id: 'format-ops',
-        title: '格式与排版',
+        title: '格式与样式',
         keywords: ['格式', '样式', '对齐', '加粗', '边框', '颜色', '列宽', '行高', '数字格式'],
-        body: `数字格式是公式结果的呈现方式：百分比 "0.00%"、千分位 "#,##0.00"、货币 "#,##0.00"、日期 "yyyy-mm-dd"。
-字体色/填充色用 6 位十六进制 RGB，例如 FF0000（红）、DDEBF7（浅蓝）。
-对齐：left / center / right。列宽用 columnWidth，行高用 rowHeight。
-批量处理前先读一次当前格式，避免重复设置。`
+        requiresTools: ['format_range', 'read_format'],
+        body: `设样式用 format_range：numberFormat（"0.00%"、"#,##0.00"、"yyyy-mm-dd"）、bold、align(left/center/right)、color/bgColor（6 位十六进制 RGB，如 DDEBF7）、border、columnWidth/rowHeight。
+调整现有表样式前先用 read_format 查合并区与已有格式，避免误盖原版式。`
     },
     {
         id: 'sheet-struct',
         title: '工作表结构',
-        keywords: ['工作表', 'sheet', '新建表', '重命名', '删除表', '标签页'],
-        body: `工作表操作：新增、重命名、删除、切换。
-跨表操作时地址写成 Sheet2!A1；表名含空格用单引号包裹：='第一季度 汇总'!A1。
-删除工作表前确认该表不需要保留引用，否则公式会出现 #REF!。`
+        keywords: ['工作表', '新建表', '建一张表', '重命名表', '删除表', '删表', '标签页'],
+        requiresTools: ['manage_sheet'],
+        body: `增删改工作表用 manage_sheet（action: add/delete/rename/list）。
+删除工作表前先不带 confirm 调一次看引用数，确认无误再传 confirm:true（WPS 会弹窗提示用户确认）；删除被引用表会导致 #REF!。`
     },
     {
         id: 'safe-edit',
-        title: '安全修改原则',
-        keywords: ['删除', '清空', '覆盖', '谨慎', '安全', '批量修改'],
-        body: `破坏性操作（清空、删除、覆盖已有值）执行前，先读取目标区域当前内容确认影响范围。
-写入公式前确认不会破坏原有数据；必要时先写入空白列做验证。
-遇到 #REF! #DIV/0! #VALUE! #N/A 通常是引用或公式写法问题，先读回公式检查。`
+        title: '安全修改与回退',
+        keywords: ['删除', '清空', '覆盖', '谨慎', '批量修改', '回退', '还原', '恢复'],
+        requiresTools: ['read_range', 'restore_backup'],
+        body: `清空、删除或覆盖已有数据前，先 read_range 确认目标区内容与边界；写错或结构操作异常时用 restore_backup 从 _备份_* 原样还原。
+_备份_* 为自动备份表，只读勿写，除非用户要求不要清理。`
     },
     {
         id: 'data-clean',
-        title: '数据清洗',
-        keywords: ['清洗', '去重', '重复', '空值', '空白', '分列', '拆分', '脏数据', '补全', '统一格式'],
-        body: `去重：辅助列写 =COUNTIF($A$2:A2,A2)，结果大于 1 即重复行，再按需删除。
-空值：判定 =IF(TRIM(A2)="",1,0)；补填用 =IF(A2="",A1,A2) 或统一写 "—" 占位。
-首尾空格一定要 TRIM 掉，否则 COUNTIF / VLOOKUP 匹配不上；不可见字符用 CLEAN 清。
-分列：=LEFT(A2,FIND("-",A2)-1)、=MID、=RIGHT 先拆到新列，核对无误再替换原列。
-文本型数字（左上角绿三角）用 =VALUE(A2) 转数值；日期是文本时用 =DATEVALUE(A2)。
-清洗一律先写新列，人工核对后再覆盖原列 —— 不要就地改，出错没法回退。`
+        title: '数据清洗与去重',
+        keywords: ['清洗', '去重', '重复', '空值', '空白', '分列', '拆分', '脏数据', '补全', '文本型'],
+        requiresTools: ['audit_range', 'coerce_numbers', 'remove_duplicates', 'replace_cells'],
+        body: `第一步直接调 audit_range 一次扫出重复行、文本型数字、首尾空格与缺失列（勿先全表 read_range）。
+随后可一次 batch 依次执行：文本型数字用 coerce_numbers；替换文本用 replace_cells（不动公式）；按列去重用 remove_duplicates（返回 removed/kept 即已完成，无需重复调用 remove_duplicates）。`
     },
     {
         id: 'datetime',
         title: '日期与时间',
         keywords: ['日期', '时间', '年月', 'today', 'datedif', '工作日', '到期', '年龄', '月份', '星期'],
-        body: `日期本质是序列号，加 1 就是一天。今天 =TODAY()，此刻 =NOW()。
-取部分 =YEAR / MONTH / DAY；拼文本 =YEAR(A2)&"年"&MONTH(A2)&"月"。
-月初 =DATE(YEAR(A2),MONTH(A2),1)；月末 =EOMONTH(A2,0)；加 N 个月 =EDATE(A2,N)。
-相差天数 =B2-A2；精确年月 =DATEDIF(A2,B2,"Y") 与 DATEDIF(A2,B2,"YM")。
-年龄 =DATEDIF(A2,TODAY(),"Y")。
-工作日 =NETWORKDAYS(开始,结束)。
-按月份汇总 =SUMIFS(金额,日期,">="&DATE(年,月,1),日期,"<="&EOMONTH(DATE(年,月,1),0))。
-日期列显示成 45000 这种整数，是数字格式没设：format_range 设 numberFormat="yyyy-mm-dd"。`
+        requiresTools: ['format_range'],
+        body: `日期本质为序列号（加 1 为次日，相减得天数）。常用：TODAY()、YEAR/MONTH/DAY、EOMONTH(A2,0)、EDATE(A2,N)、DATEDIF(A2,B2,"Y"/"YM")、NETWORKDAYS。
+日期显示成 45000 整数时，用 format_range 设 numberFormat:"yyyy-mm-dd"，不要改公式。`
     },
     {
         id: 'conditional-format',
-        title: '条件标记与上色',
-        keywords: ['条件格式', '标红', '高亮', '标记', '着色', '预警', '数据条', '颜色区分'],
-        body: `JSAPI 里直接配条件格式不稳，可靠做法是「公式判定 + 静态上色」两步：
-1. 辅助列写判定，如 =IF(D2<60,"需补考","")，再 read_range 读回命中结果；
-2. 对命中的行调 format_range 设 bgColor。
-常用配色：红 FFE0E0 不达标、黄 FFF2CC 待确认、绿 E2F0D9 达标、灰 F2F2F2 作废。
-大面积上色要按连续区间合并成一次调用，不要逐格调用 —— 每格一次跨进程开销很贵。
-上色前先读一次 Interior.Color，别把用户原有的底色覆盖掉。
-判定条件不要硬编码在颜色里，把阈值写进单独的单元格，用户才好调整。`
+        title: '条件格式与预警着色',
+        keywords: ['条件格式', '标红', '高亮', '着色', '预警', '颜色区分'],
+        requiresTools: ['format_range', 'read_format'],
+        body: `优先用 format_range 的 conditional 数据驱动着色（比手涂色更稳、随数值自动更新）：
+整行预警用公式型规则：{ type:"formula", formula:"$G2<2.5", bgColor:"FFC7CE" }；清除旧规则传 conditional:"clear"。
+静态配色建议：红 FFE0E0、黄 FFF2CC、绿 E2F0D9、灰 F2F2F2；动底色前先 read_format 检查原格式，大面积按连续区间一次设置。`
     },
     {
         id: 'cross-summary',
         title: '交叉汇总与多表合并',
-        keywords: ['交叉', '透视', '矩阵', '汇总表', '合并', '对比', '分类汇总', '月度汇总'],
-        body: `二维交叉表（行=分类，列=月份）单格公式：
-=SUMIFS(金额列,类别列,$A3,月份列,B$2)
-注意 $ 的位置：$A3 锁列不锁行、B$2 锁行不锁列 —— 填满整块矩阵靠的就是这个。
-也可用 =SUMPRODUCT((类别列=$A3)*(月份列=B$2)*金额列)，条件更多时更灵活。
-多表结构一致时：先把各表用 copy_range 且 onlyValues=true 汇到一张明细表，再统一汇总 ——
-比写跨表 SUMPRODUCT 稳得多，出错也容易查。
-汇总表用 manage_sheet 新建，write_range 写表头，fill_formula 填矩阵，末行合计用 =SUM 不要手写常数。
-行列标题必须和明细里的写法完全一致，多一个空格就对不上。`
+        keywords: ['交叉', '矩阵', '汇总表', '多表合并', '分类汇总', '月度汇总', '跨表汇总'],
+        requiresTools: ['analyze_sheet', 'profile_range'],
+        body: `多张同构表求同一分布/合计：直接用 profile_range({ addresses:[...], groupBy:... }) 或 analyze_sheet({ sheets:[...], groupBy:..., out:"汇总!A1" })，不要逐表循环或复制拼临时表。
+二维交叉公式用混合引用锁行列：=SUMIFS(金额列, 类别列, $A3, 月份列, B$2)；多表口径一致时先 spec({ action:"define" }) 再落块。`
     },
     {
         id: 'error-doctor',
         title: '公式诊断',
-        keywords: ['错误', '报错', 'ref', 'n/a', '不对', '算错', '异常', '诊断', 'value', 'name'],
-        body: `第一步永远是 read_range 且 formula=true 读回公式原文，对照真实地址找偏移。
-#N/A：VLOOKUP 找不到 —— 查是否漏了 FALSE、查找值有首尾空格、两边类型不一致（文本 vs 数字）。
-#REF!：引用区域被删除，或整列被覆盖过。
-#DIV/0!：分母为 0 或空 —— 用 =IF(B2=0,"",A2/B2) 或 IFERROR 包一层。
-#VALUE!：把文本当数字算 —— 先用 VALUE 或 -- 转换。
-#NAME?：函数名拼错、文本参数没加双引号、用了当前版本不支持的函数。
-#NUM!：结果越界或不收敛。
-整列只有个别格错：多半相对引用在填充时跑偏，检查 $ 的位置。
-数值算对了但显示怪：那是数字格式问题，不要改公式。`
+        keywords: ['报错', '#ref', '#n/a', '#div', '#value', '#name', '算错', '公式错误', '公式异常', '诊断'],
+        requiresTools: ['read_range', 'lint_range'],
+        body: `第一步永远是 read_range({ formula:true }) 读回公式原文核对地址，配合 lint_range 查未锁区间/硬编码阈值/IFERROR 吞错。
+常见错因：#N/A 缺精确匹配 FALSE 或有首尾空格/类型不一致；#REF! 引用区被删；#DIV/0! 除零；#VALUE! 文本参与运算；#NAME? 函数拼错或文本缺双引号。`
     },
     {
         id: 'report-layout',
         title: '报表排版',
-        keywords: ['报表', '排版', '美观', '标题', '页眉', '打印', '专业', '好看', '规范'],
-        body: `一份干净的报表：
-第 1 行大标题：合并 A1:F1，字号 16、加粗、居中。
-第 2 行表头：加粗、浅灰底 F2F2F2、居中。
-数据区：统一数字格式（金额 #,##0.00、百分比 0.00%），文本左对齐、数字右对齐。
-末行合计：加粗 + 上边框，用 =SUM 而非手算。
-列宽用 auto_fit 自适应，关键列再手动设 columnWidth。
-长表冻结首行：freeze_panes target="row"。
-两万行以上不要做隔行底纹，会明显拖慢渲染。
-排版只动外观，不碰数值和表头文字；改完要能一句话说清改了哪几处。`
+        keywords: ['报表', '排版', '美观', '美化', '页眉', '打印', '好看', '版式'],
+        requiresTools: ['format_range', 'auto_fit', 'freeze_panes'],
+        body: `标准报表排版（只改外观、不动数值与表头文字）：
+1) 表头加粗 + 浅灰底 F2F2F2 + 居中；数据区统一数字格式（金额 #,##0.00、百分比 0.00%），文本左对齐、数字右对齐；
+2) 末行合计加粗 + 上边框（公式用 =SUM）；
+3) 用 auto_fit 自适应列宽，长表用 freeze_panes({ target:"row" }) 冻结首行。`
+    },
+    {
+        id: 'reconcile-check',
+        title: '多表对账与终检',
+        keywords: ['对账', '勾稽', '对不上', '差额', 'reconcile'],
+        requiresTools: ['reconcile'],
+        body: `第一步直接调用 reconcile({ total:"总汇总!B2:B4", partsAt:"B2:B4", sheets:["华东","华北","华南"] }) 或配 sheetNamesFrom 逐项找差额 —— 严禁先逐表 read_range 摸底！
+查出差额行后，只对出错的那几格调 read_range({ formula:true }) 看公式并用 set_formula/fill_formula 修复（保持公式联动，不要改成写死常数）。`
+    },
+    {
+        id: 'recheck-final',
+        title: '改后一站式复检',
+        keywords: ['复检', '终检', '再检查', '重新检查', '过一遍', 'recheck'],
+        requiresTools: ['recheck'],
+        body: `修改收尾用 recheck({ ranges:[...], claims:{...}, reconcile:{...} }) 一次跑完公式体检、脏数据、文字结论与对账，只回问题摘要。`
+    },
+    {
+        id: 'filter-extract',
+        title: '条件筛选与导出',
+        keywords: ['筛选', '过滤', 'filter', '挑出', '提取', '另存', '导出'],
+        requiresTools: ['set_filter', 'filter_to_sheet'],
+        body: `第一步直接用 filter_to_sheet 按条件筛选并一次导出静态新表（如 filter:'部门="研发部" && 月薪>=15000'，不动源表，勿先全表 read_range 手筛）；仅隐藏不匹配行用 set_filter。导出后可把 format_range + auto_fit + freeze_panes 合进一次 batch。`
+    },
+    {
+        id: 'chart-pivot',
+        title: '图表可视化',
+        keywords: ['图表', '画图', '组合图', '双轴', '柱状图', '柱形图', '条形图', '折线图', '饼图', '圆环图', '散点图', '可视化', 'chart'],
+        requiresTools: ['manage_chart'],
+        body: `1) 多列表画图必须显式传 categoryColumn（如 "姓名"）和 valueColumns（如 ["平时总成绩"]），避免误画学号/编号列。
+2) 严禁把量纲悬殊的指标（如百分比 96.1%、分数 85、人数 306）塞进同一张单轴图：要么拆成多张独立图，要么用 type:"combo" + secondarySeries:["出勤率"] 挂副轴。
+3) 分类项 ≥ 8 或中文标签较长时优先用横向条形图 type:"bar" 防标签截断；饼图/圆环图仅用于占比且 ≤ 7 项。
+4) anchor 留空或保持 avoidOverlap:true 让多张图自动错位不重叠；创建后务必查看返回的 series（min/max）、autoExcludedColumns 与 warnings，若有警告立即用 action:"update" 修正，检视用 action:"inspect"，导出用 action:"export"。`
+    },
+    {
+        id: 'sheet-image',
+        title: '表格图片与区域截图',
+        keywords: ['图片', '插图', '图像', '照片', '截图', 'logo', '图标', '导出图片', 'image', 'picture'],
+        requiresTools: ['manage_image'],
+        body: `1) 插图：manage_image({ action:"insert", path:"...", anchor:"E2" })，需贴合单元格/区域传 fitCell:true（自动配 move_and_size）；尺寸支持 unit:"pt"|"cm"|"mm"|"px"。
+2) 管理：action:"list" 查图片坐标/大小/锚点；action:"update" 调位置/尺寸/旋转/停靠模式；action:"delete" 按名或序号删除（all:true 需配 confirm:true）。
+3) 区域导出图片：manage_image({ action:"export_range", address:"A1:E10", outputPath:"...png" })，自动通过临时图表导出并立即清理。`
+    },
+    {
+        id: 'pivot-table',
+        title: '数据透视表',
+        keywords: ['透视表', '数据透视', '交叉汇总', '二维汇总', 'pivot'],
+        requiresTools: ['create_pivot'],
+        body: `create_pivot 默认 mode:"auto" 优先尝试 WPS 原生透视表，受限时自动生成带行列总计的可编辑 matrix 二维交叉表；若后续还要基于结果写公式或画图，直接用 mode:"matrix" 更稳。`
+    },
+    {
+        id: 'multi-sheet-link',
+        title: '总表与多张分表动态联动',
+        keywords: ['联动', '同步', '实时更新', '跟着变', '自动更新', '总表', '分表', '省份表', 'vstack', 'filter'],
+        requiresTools: ['filter_to_sheet'],
+        body: `表格公式物理上不可双向联动（会循环引用），只能选定单向并一步调用 filter_to_sheet（严禁手写多层 IFERROR/INDEX/INDIRECT 或扫描 10 万行如 $2:$100000，也严禁 SMALL(IF) 数组公式）：
+1) 总表 → 各分表（最推荐，改总表分表自动变）：
+   · 若已有总表：filter_to_sheet({ source:"总表!A1:J2005", splitBy:"省份", linkMode:"filter" })
+   · 若需先合源表建总表：filter_to_sheet({ sources:["团队报名!A1:H1791","个人报名!A1:H220"], dedupeBy:["学号","姓名"], splitBy:"省份", target:"总表", linkMode:"filter" })
+   （工具自动建唯一总表，且每张分表仅在 A2 写 1 个 =FILTER 动态溢出公式，秒算零卡顿！）
+2) 各分表 → 总表（改分表总表自动变）：
+   · filter_to_sheet({ sources:["吉林","浙江","广东",...], target:"总表", linkMode:"vstack" })（仅在总表 A2 写 1 个 =LET+VSTACK+FILTER 溢出公式）。
+3) 工具会自动探测 WPS 是否支持动态数组；若老版不支持（#NAME?），自动降级纯值同步并明确说明。`
+    },
+    {
+        id: 'formula-linkage',
+        title: '语义化跨表联动公式（优先用 link_formulas）',
+        keywords: ['联动', '跨表', '引用', '同步', '图表汇总', '汇总表', '指标', '公式', 'link'],
+        requiresTools: ['link_formulas'],
+        body: `宽表（>12 列）或多行表头/权重副行场景下，严禁手数 AF/AG 列字母或肉眼猜行号！直接用 link_formulas 自动探测表头行与真实数据起止行（跳过权重行/空行/合计行）并生成带绝对引用与空值安全的公式：
+1) 跨表直引列：link_formulas({ mode:"columns", source:"Sheet1", target:"图表汇总!A1", columns:["姓名","平时总成绩"] })（自动生成 =IF(源="","",源) 防空行显示 0）。
+2) 指标汇总块：link_formulas({ mode:"metrics", source:"Sheet1", target:"图表汇总!D1", metrics:[{label:"平均平时总成绩",fn:"avg",column:"平时总成绩",round:1},{label:"最高平时总成绩",fn:"max",column:"平时总成绩"},{label:"最低平时总成绩",fn:"min",column:"平时总成绩"},{label:"出勤人次",fn:"countif",fromColumn:"E",toColumn:"U",criteria:"√"}] })。
+3) 按主键拉列：link_formulas({ mode:"lookup", source:"源表", target:"汇总!B1", keyColumn:"学号", targetKeyColumn:"A", valueColumns:["姓名","总分"] })。
+注意：多表拆表/合表动态数组溢出仍用 filter_to_sheet(linkMode:"filter"|"vstack")。`
+    },
+    {
+        id: 'cross-host-word',
+        title: '表格 ↔ Word 双宿主协同',
+        keywords: ['word', '文档', '文字', '报告', '论文', '汇报', 'docx', '推送', '同步到文档', '写进文档'],
+        requiresTools: ['word_bridge'],
+        body: `可通过 word_bridge 直接读写当前打开的 WPS 文字（Word）文档（需 Word 端已打开「文档 Agent」面板连接）：
+1) 查状态/核对报告：action:"status" / "context" / "read" / "search"（只读，Chat 模式也可使用）。
+2) 一键推汇总表进 Word：action:"push_table"（传 address、caption、style:"three_line"，自动读取区域并建学术三线表）。
+3) 推送结论或标题：action:"push_text"（传 text、可选 level:1~6）。`
     }
 ]
 
@@ -173,14 +224,21 @@ SUMIFS(求和区域, 条件区域1, 条件1, 条件区域2, 条件2, ...)
  * @param {string} text 用户输入
  * @param {object} [opt]
  * @param {number} [opt.max] 最多返回技能数
+ * @param {Set<string>|string[]} [opt.availableTools] 当前可用工具集合（提供时会过滤掉依赖未加载工具的技能）
  * @returns {Array} 命中的技能
  */
 export function matchSkills(text, opt = {}) {
     const max = opt.max ?? 3
     if (!text) return []
+    const avail = opt.availableTools
+        ? (opt.availableTools instanceof Set ? opt.availableTools : new Set(opt.availableTools))
+        : null
     const lower = String(text).toLowerCase()
     const hits = []
     for (const s of SKILLS) {
+        if (avail && Array.isArray(s.requiresTools) && s.requiresTools.some((t) => !avail.has(t))) {
+            continue
+        }
         let score = 0
         for (const kw of s.keywords) {
             const k = kw.toLowerCase()

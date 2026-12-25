@@ -13,8 +13,10 @@ import { esc } from './metrics-ui.js'
 export function createSessionModal(ctx) {
     const {
         $, getCurrentSession, getSessionIndex, applySessionIndex,
-        applySession, flushSave, newSession, currentDocName, isStreaming, updateSessionMeta
+        applySession, flushSave, cancelPendingSave, waitSaveChain, newSession,
+        currentDocName, currentHost, isStreaming, updateSessionMeta
     } = ctx
+    const hostKey = () => (typeof currentHost === 'function' ? currentHost() : '')
 
     const sessionModal = $('sessionModal')
     const sessListEl = $('sessList')
@@ -23,6 +25,7 @@ export function createSessionModal(ctx) {
     const btnPurgeArchived = $('btnPurgeArchived')
 
     let sessionTab = 'active'
+    let switchSeq = 0
 
     function isOpen() {
         return !!(sessionModal && !sessionModal.hidden)
@@ -60,9 +63,15 @@ export function createSessionModal(ctx) {
             showSessionTip('正在执行任务，先点「停止」再切换会话')
             return
         }
+        const seq = ++switchSeq
         await flushSave()
         try {
             const data = await fetchSession(id)
+            if (seq !== switchSeq) return
+            if (isStreaming()) {
+                showSessionTip('正在执行任务，已取消切换会话')
+                return
+            }
             if (!data) {
                 showSessionTip('这个会话已经不存在了，可能被删除')
                 return
@@ -86,7 +95,7 @@ export function createSessionModal(ctx) {
             return
         }
         try {
-            applySessionIndex(await fetchSessionList())
+            applySessionIndex(await fetchSessionList(hostKey()))
             renderSessionList()
         } catch (err) {
             sessListEl.innerHTML = `<div class="sess-empty">读取会话失败：${esc(err?.message || err)}</div>`
@@ -186,6 +195,10 @@ export function createSessionModal(ctx) {
             if (op === 'open') {
                 await switchSession(meta.id)
             } else if (op === 'archive') {
+                if (meta.id === currentSession?.id && isStreaming()) {
+                    showSessionTip('当前会话正在执行中，请先停止后再归档')
+                    return
+                }
                 await flushSave()
                 const out = await archiveSession(meta.id, true)
                 if (out?.list) applySessionIndex(out.list)
@@ -209,6 +222,10 @@ export function createSessionModal(ctx) {
     }
 
     async function confirmDelete(meta, row) {
+        if (meta.id === getCurrentSession()?.id && isStreaming()) {
+            showSessionTip('当前会话正在执行中，请先停止后再删除')
+            return
+        }
         if (row.dataset.confirm !== '1') {
             row.dataset.confirm = '1'
             const btn = row.querySelector('[data-op="delete"]')
@@ -225,10 +242,15 @@ export function createSessionModal(ctx) {
             return
         }
 
-        const out = await deleteSession(meta.id)
+        const h = hostKey()
+        if (meta.id === getCurrentSession()?.id) {
+            if (typeof cancelPendingSave === 'function') cancelPendingSave()
+            if (typeof waitSaveChain === 'function') await waitSaveChain().catch(() => {})
+        }
+        const out = await deleteSession(meta.id, h)
         if (out?.list) applySessionIndex(out.list)
         if (meta.id === getCurrentSession()?.id) {
-            applySession(createSession({ doc: currentDocName() }))
+            applySession(createSession({ doc: currentDocName(), host: h || 'sheet' }))
         }
         renderSessionList()
     }

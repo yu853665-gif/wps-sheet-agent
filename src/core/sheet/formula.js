@@ -6,7 +6,7 @@
  * 从 sheet.js 拆出来的（只搬代码，未改逻辑）。
  */
 import {
-    ERR_RE, attachBook, bookByName, bookLabel, books, boxAddr, cellRef, codedError, isBlankValue, numToCol, parseRefToken, range, rangeBounds, readMatrix, sameBookName, sheet, sheetIn, sheetName, sheetNames, shrinkToUsed, usedBounds, workbook
+    ERR_RE, attachBook, bookByName, bookLabel, bookOfSheet, books, boxAddr, cellAt, cellRef, codedError, colToNum, detectSheetStructure, isBlankValue, numToCol, parseRefToken, range, rangeBounds, readMatrix, sameBookName, sheet, sheetIn, sheetName, sheetNames, shrinkToUsed, usedBounds, workbook
 } from './base.js'
 import {
     find, profile, read
@@ -19,7 +19,7 @@ import {
  * 汇总表里 21×11 个 INDIRECT 会让全簿重算明显变慢。写公式时不提一句，
  * 用户只能怪「表格卡」，模型也想不到该换成直接引用。
  */
-export const VOLATILE_FN_RE = /\b(INDIRECT|OFFSET|RAND|RANDBETWEEN|NOW|TODAY|CELL|INFO|RTD)\s*\(/gi
+const VOLATILE_FN_RE = /\b(INDIRECT|OFFSET|RAND|RANDBETWEEN|NOW|TODAY|CELL|INFO|RTD)\s*\(/gi
 
 
 /**
@@ -88,6 +88,13 @@ export function volatileTailOf(vol) {
  * @param {number} [totalRows] 实际写入行数（大于探测行数时标记 sampled）
  * @returns {{settled: object|null, warnings: string[]}}
  */
+/** 判断公式是否显式包含返回空串 "" 的分支（如 IFERROR(...,"") / IF(...,"",...)），避免把有意留空误报为函数不支持。 */
+function formulaCanReturnBlank(formula) {
+    const s = String(formula || '')
+    if (!/""/.test(s)) return false
+    return /\b(?:IF|IFS|IFERROR|IFNA)\s*\(/i.test(s)
+}
+
 export function probeFormulaHealth(ws, pb, totalRows = 0) {
     const probeRows = pb.rows
     const probeCols = pb.cols
@@ -96,10 +103,15 @@ export function probeFormulaHealth(ws, pb, totalRows = 0) {
         : `${cellRef(pb.row1, pb.col1)}:${cellRef(pb.row2, pb.col2)}`
 
     let settled = null
+    let formulasProbeRef = []
+    let probeRef = []
     try {
         const probe = readMatrix(ws, ws.Range(probeAddr), pb, 'value', probeRows)
         const formulasProbe = readMatrix(ws, ws.Range(probeAddr), pb, 'formula', probeRows)
+        formulasProbeRef = formulasProbe
+        probeRef = probe
         let blank = 0
+        let intentionalBlank = 0
         let formulaCells = 0
         let errorCount = 0
         let storedAsText = 0
@@ -126,8 +138,12 @@ export function probeFormulaHealth(ws, pb, totalRows = 0) {
                         }
                     }
                 } else if (isBlankValue(v)) {
-                    blank++
-                    if (blankSamples.length < 5) blankSamples.push(at)
+                    if (formulaCanReturnBlank(f)) {
+                        intentionalBlank++
+                    } else {
+                        blank++
+                        if (blankSamples.length < 5) blankSamples.push(at)
+                    }
                 } else if (typeof v === 'string' && v.trim().startsWith('=')) {
                     storedAsText++
                     if (textSamples.length < 3) textSamples.push(at)
@@ -137,7 +153,8 @@ export function probeFormulaHealth(ws, pb, totalRows = 0) {
         settled = {
             probed: probeRows * probeCols,
             formulaCells,
-            blankAfterCalc: blank,
+            blankAfterCalc: blank + intentionalBlank,
+            ...(intentionalBlank ? { intentionalBlankCells: intentionalBlank } : {}),
             ...(blank ? { blankFormulaCells: { count: blank, samples: blankSamples } } : {}),
             ...(storedAsText ? { storedAsText, storedAsTextSamples: textSamples } : {}),
             ...(errorCount ? { errorCount, errors: errs } : {}),
@@ -145,6 +162,18 @@ export function probeFormulaHealth(ws, pb, totalRows = 0) {
             ...(totalRows > probeRows ? { sampled: true, sampledRows: probeRows } : {})
         }
     } catch { /* 探测失败不影响写入结果 */ }
+
+    if (settled) {
+        try {
+            const sem = auditFormulaSemantics(ws, pb, formulasProbeRef, probeRef)
+            if (sem.referencedColumns.length) settled.referencedColumns = sem.referencedColumns
+            if (sem.issues.length) settled.semanticIssues = sem.issues
+            if (sem.recomputedChecked > 0) {
+                settled.recomputedChecked = sem.recomputedChecked
+                settled.recomputedMatched = sem.recomputedMatched
+            }
+        } catch { /* 语义体检异常不影响写入 */ }
+    }
 
     if (!settled) return { settled: null, warnings: [] }
 
@@ -166,10 +195,6 @@ export function probeFormulaHealth(ws, pb, totalRows = 0) {
     /*
      * 「公式算了但结果是空」和「环境不认识这个函数」必须分开说，并且明确
      * 「这不是用户的表有问题」。
-     *
-     * 实测里模型遇到这种情况会：① 反复 recalculate + 回读；② 留下一行空公式；
-     * ③ 手填一个估计值（3000）并在回答里说「你的表算不出」。
-     * 三种都不可接受 —— 尤其是把环境限制说成用户数据的问题。
      */
     if (settled.unsupportedFunctions) {
         warnings.push(
@@ -186,7 +211,614 @@ export function probeFormulaHealth(ws, pb, totalRows = 0) {
             '不要据此填估计值；分组统计改用 profile_range({groupBy,aggs})，写完不要再回读验证。'
         )
     }
+    if (Array.isArray(settled.semanticIssues) && settled.semanticIssues.length) {
+        for (const si of settled.semanticIssues.slice(0, 4)) {
+            warnings.push(si.message)
+        }
+        if (settled.semanticIssues.length > 4) {
+            warnings.push(`另有 ${settled.semanticIssues.length - 4} 处公式语义风险，请见 settled.semanticIssues`)
+        }
+    }
     return { settled, warnings }
+}
+
+const AGG_FN_RE = /\b(SUM|AVERAGE|MAX|MIN|COUNT|COUNTA|COUNTIF|SUMIF|AVERAGEIF|MEDIAN|STDEV(?:\.S|\.P)?)\s*\(/i
+const SINGLE_CELL_LINK_RE = /^=\s*(?:(?:'((?:''|[^'])+)'|([^'!"\s()+\-*/^&<>%=,]+))!\s*)?\$?([A-Z]{1,3})\$?(\d{1,7})\s*$/i
+const SEM_SUMMARY_LABEL_RE = /^\s*(合计|总计|平均|均值|小计|汇总|最高|最低|最大|最小|统计)/
+const METRIC_PREFIX_RE = /^(?:平均|最高|最低|最大|最小|总计|合计|汇总|人数|人次|总)\s*/
+
+/**
+ * 公式语义体检（写后自动运行，抓出「不报错但算错/串列/漏行/引空得 0」4 类真机高频坑）：
+ *  1. zeroFromBlankRef: 单格跨表/本表直引得到 0，但源格本身为空
+ *  2. suspectHeaderRowIncluded: 聚合区间首行落在表头/权重/空行（如 AF7=5 混入 MIN(AF7:AF23)）
+ *  3. omittedAdjacentData: 聚合区间下方或上方紧邻未被纳入的连续数据行（触发 WPS 绿三角）
+ *  4. columnMismatch: 左侧标签（如「最低平时总成绩」）与引用列真实表头（「平时互动成绩」）明显错列
+ *
+ * 同时回显 referencedColumns（跨表引用列的真实表头与数据行区间），方便小模型一步自查。
+ */
+/** 分割顶层公式参数（尊重引号与括号嵌套）。 */
+function splitFormulaArgs(argStr) {
+    const out = []
+    let cur = ''
+    let depth = 0
+    let inStr = false
+    for (let i = 0; i < argStr.length; i++) {
+        const ch = argStr[i]
+        if (ch === '"') {
+            inStr = !inStr
+            cur += ch
+            if (inStr && argStr[i + 1] === '"') { cur += '"'; i++ }
+            continue
+        }
+        if (!inStr) {
+            if (ch === '(') depth++
+            else if (ch === ')') depth = Math.max(0, depth - 1)
+            else if (ch === ',' && depth === 0) { out.push(cur.trim()); cur = ''; continue }
+        }
+        cur += ch
+    }
+    if (cur.trim() || out.length) out.push(cur.trim())
+    return out
+}
+
+/** Excel 通配符匹配（* / ?）。 */
+function matchWildcardCI(str, pat) {
+    const esc = String(pat).replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.')
+    try { return new RegExp(`^${esc}$`, 'i').test(String(str)) } catch { return false }
+}
+
+/** 按 Excel COUNTIF/SUMIF/MAXIFS 条件语义匹配单元格值。 */
+function matchExcelCrit(cellVal, crit) {
+    if (crit === null || crit === undefined) return isBlankValue(cellVal)
+    if (typeof crit === 'number' && Number.isFinite(crit)) {
+        if (isBlankValue(cellVal)) return false
+        const nv = Number(cellVal)
+        return Number.isFinite(nv) && nv === crit
+    }
+    if (typeof crit === 'boolean') return Boolean(cellVal) === crit
+    const cs = String(crit)
+    const opM = /^(>=|<=|<>|!=|=|>|<)([\s\S]*)$/.exec(cs)
+    if (opM) {
+        const op = opM[1]
+        const rhs = opM[2]
+        if (rhs === '') {
+            if (op === '=') return isBlankValue(cellVal)
+            if (op === '<>' || op === '!=') return !isBlankValue(cellVal)
+        }
+        const rn = Number(rhs)
+        const rhsIsNum = rhs.trim() !== '' && Number.isFinite(rn)
+        if (rhsIsNum && !isBlankValue(cellVal)) {
+            const ln = Number(cellVal)
+            if (Number.isFinite(ln)) {
+                if (op === '=') return ln === rn
+                if (op === '<>' || op === '!=') return ln !== rn
+                if (op === '>') return ln > rn
+                if (op === '>=') return ln >= rn
+                if (op === '<') return ln < rn
+                if (op === '<=') return ln <= rn
+            }
+        }
+        if (op === '>' || op === '>=' || op === '<' || op === '<=') return false
+        const ls = isBlankValue(cellVal) ? '' : String(cellVal)
+        const eq = rhs.includes('*') || rhs.includes('?')
+            ? matchWildcardCI(ls, rhs)
+            : ls.toLowerCase() === rhs.toLowerCase()
+        return (op === '<>' || op === '!=') ? !eq : eq
+    }
+    if (cs === '') return isBlankValue(cellVal)
+    const numCrit = Number(cs)
+    if (cs.trim() !== '' && Number.isFinite(numCrit) && !isBlankValue(cellVal)) {
+        const ln = Number(cellVal)
+        if (Number.isFinite(ln)) return ln === numCrit
+    }
+    const ls = isBlankValue(cellVal) ? '' : String(cellVal)
+    if (cs.includes('*') || cs.includes('?')) return matchWildcardCI(ls, cs)
+    return ls.toLowerCase() === cs.toLowerCase()
+}
+
+/**
+ * 独立 JS 抽样回算常见聚合/条件聚合公式，用于发现老版 WPS 静默降级或未重算导致的错值。
+ * 对无法安全静态解析的表达式一律返回 null（绝不误报）。
+ */
+function recomputeSimpleFormula(ws, formula, resolveRefWs, rangeCache) {
+    let body = String(formula || '').trim()
+    if (!body.startsWith('=')) return null
+    body = body.slice(1).trim()
+    if (!body) return null
+
+    // 剥离最外层常见包装：IFERROR(inner, fallback) / ROUND(inner, digits)
+    let roundDigits = null
+    let allowBlankFallback = false
+    for (let unwrap = 0; unwrap < 3; unwrap++) {
+        const fnM = /^(IFERROR|ROUND)\s*\(([\s\S]*)\)$/i.exec(body)
+        if (!fnM) break
+        const fnName = fnM[1].toUpperCase()
+        const args = splitFormulaArgs(fnM[2])
+        if (args.length !== 2) return null
+        if (fnName === 'IFERROR') {
+            const fb = args[1].trim()
+            if (fb === '""') allowBlankFallback = true
+            body = args[0].trim()
+        } else if (fnName === 'ROUND') {
+            const d = Number(args[1])
+            if (!Number.isFinite(d) || Math.abs(d) > 12) return null
+            roundDigits = Math.trunc(d)
+            body = args[0].trim()
+        }
+    }
+
+    const topM = /^(SUM|AVERAGE|MAX|MIN|COUNT|COUNTA|MEDIAN|COUNTIF|SUMIF|AVERAGEIF|COUNTIFS|SUMIFS|AVERAGEIFS|MAXIFS|MINIFS)\s*\(([\s\S]*)\)$/i.exec(body)
+    if (!topM) return null
+    const fn = topM[1].toUpperCase()
+    const args = splitFormulaArgs(topM[2])
+    const curSheet = sheetName(ws)
+
+    const parseRangeExpr = (expr) => {
+        const s = String(expr || '').trim()
+        const m = /^(?:\[([^\]]+)\])?(?:'((?:''|[^'])+)'|([^'!"\[\],()=+\-*/^&<>%\s:!]+))!(\$?[A-Za-z]{1,3}\$?\d{1,7}(?::\$?[A-Za-z]{1,3}\$?\d{1,7})?|\$?[A-Za-z]{1,3}:\$?[A-Za-z]{1,3})$/.exec(s)
+            || /^(?:())(?:())()(\$?[A-Za-z]{1,3}\$?\d{1,7}:\$?[A-Za-z]{1,3}\$?\d{1,7}|\$?[A-Za-z]{1,3}:\$?[A-Za-z]{1,3})$/.exec(s)
+        if (!m) return null
+        const refBook = m[1] || ''
+        const refSheet = m[2] ? m[2].replace(/''/g, "'") : (m[3] || curSheet)
+        const addrRaw = m[4].replace(/\$/g, '')
+        const refWs = resolveRefWs(refSheet === curSheet && !refBook ? '' : refSheet, refBook)
+        if (!refWs) return null
+        let box
+        const axisM = /^([A-Za-z]{1,3}):([A-Za-z]{1,3})$/.exec(addrRaw)
+        if (axisM) {
+            let ub
+            try { ub = usedBounds(refWs) } catch { return null }
+            const c1 = colToNum(axisM[1].toUpperCase())
+            const c2 = colToNum(axisM[2].toUpperCase())
+            const r2 = Math.min(ub.row2 || 1, 5000)
+            box = { row1: 1, col1: Math.min(c1, c2), row2: r2, col2: Math.max(c1, c2), rows: r2, cols: Math.abs(c2 - c1) + 1 }
+        } else {
+            const p = addrRaw.split(':')
+            const a = parseRefToken(p[0].toUpperCase())
+            const b = parseRefToken((p[1] || p[0]).toUpperCase())
+            if (!a || !b) return null
+            const r1 = Math.min(a.row, b.row), r2 = Math.max(a.row, b.row)
+            const c1 = Math.min(a.col, b.col), c2 = Math.max(a.col, b.col)
+            if ((r2 - r1 + 1) * (c2 - c1 + 1) > 20000) return null
+            box = { row1: r1, col1: c1, row2: r2, col2: c2, rows: r2 - r1 + 1, cols: c2 - c1 + 1 }
+        }
+        const ck = `${refBook}|${refSheet}|${boxAddr(box)}`
+        if (!rangeCache.has(ck)) {
+            try {
+                const mat = readMatrix(refWs, refWs.Range(boxAddr(box)), box, 'value', box.rows)
+                rangeCache.set(ck, mat)
+            } catch { return null }
+        }
+        return { box, mat: rangeCache.get(ck) }
+    }
+
+    const resolveCritExpr = (expr) => {
+        const s = String(expr || '').trim()
+        if (s.startsWith('"') && s.endsWith('"') && s.length >= 2) {
+            return s.slice(1, -1).replace(/""/g, '"')
+        }
+        if (/^-?\d+(?:\.\d+)?$/.test(s)) return Number(s)
+        if (/^(true|false)$/i.test(s)) return s.toLowerCase() === 'true'
+        const cellM = /^(?:(?:'((?:''|[^'])+)'|([^'!"\[\],()=+\-*/^&<>%\s:!]+))!)?\$?([A-Za-z]{1,3})\$?(\d{1,7})$/.exec(s)
+        if (cellM) {
+            const cs = cellM[1] ? cellM[1].replace(/''/g, "'") : (cellM[2] || '')
+            const targetWs = cs ? resolveRefWs(cs, '') : ws
+            if (!targetWs) return undefined
+            try { return cellAt(targetWs, Number(cellM[4]), colToNum(cellM[3].toUpperCase())).Value2 } catch { return undefined }
+        }
+        return undefined
+    }
+
+    let rawVal = null
+    if (fn === 'SUM' || fn === 'AVERAGE' || fn === 'MAX' || fn === 'MIN' || fn === 'COUNT' || fn === 'COUNTA' || fn === 'MEDIAN') {
+        if (args.length !== 1) return null
+        const rg = parseRangeExpr(args[0])
+        if (!rg) return null
+        const flat = []
+        const nums = []
+        for (const row of rg.mat) {
+            for (const v of (row || [])) {
+                if (!isBlankValue(v)) flat.push(v)
+                if (typeof v === 'number' && Number.isFinite(v)) nums.push(v)
+            }
+        }
+        if (fn === 'COUNTA') rawVal = flat.length
+        else if (fn === 'COUNT') rawVal = nums.length
+        else if (fn === 'SUM') rawVal = nums.reduce((a, b) => a + b, 0)
+        else if (fn === 'AVERAGE') { if (!nums.length) return null; rawVal = nums.reduce((a, b) => a + b, 0) / nums.length }
+        else if (fn === 'MAX') rawVal = nums.length ? Math.max(...nums) : 0
+        else if (fn === 'MIN') rawVal = nums.length ? Math.min(...nums) : 0
+        else if (fn === 'MEDIAN') {
+            if (!nums.length) return null
+            const s = nums.slice().sort((a, b) => a - b)
+            const mid = Math.floor(s.length / 2)
+            rawVal = s.length % 2 ? s[mid] : (s[mid - 1] + s[mid]) / 2
+        }
+    } else if (fn === 'COUNTIF' || fn === 'SUMIF' || fn === 'AVERAGEIF') {
+        if (args.length < 2 || args.length > 3) return null
+        const critRg = parseRangeExpr(args[0])
+        const crit = resolveCritExpr(args[1])
+        if (!critRg || crit === undefined) return null
+        const valRg = (fn !== 'COUNTIF' && args[2]) ? parseRangeExpr(args[2]) : critRg
+        if (!valRg) return null
+        if (critRg.box.rows !== valRg.box.rows || critRg.box.cols !== valRg.box.cols) return null
+        let hits = 0
+        let sum = 0
+        let numHits = 0
+        for (let r = 0; r < critRg.box.rows; r++) {
+            for (let c = 0; c < critRg.box.cols; c++) {
+                const cv = (critRg.mat[r] || [])[c]
+                if (!matchExcelCrit(cv, crit)) continue
+                hits++
+                if (fn !== 'COUNTIF') {
+                    const vv = (valRg.mat[r] || [])[c]
+                    if (typeof vv === 'number' && Number.isFinite(vv)) { sum += vv; numHits++ }
+                }
+            }
+        }
+        if (fn === 'COUNTIF') rawVal = hits
+        else if (fn === 'SUMIF') rawVal = sum
+        else { if (!numHits) return null; rawVal = sum / numHits }
+    } else {
+        // COUNTIFS / SUMIFS / AVERAGEIFS / MAXIFS / MINIFS
+        const hasVal = fn !== 'COUNTIFS'
+        const valRg = hasVal ? parseRangeExpr(args[0]) : null
+        if (hasVal && !valRg) return null
+        const startIdx = hasVal ? 1 : 0
+        if ((args.length - startIdx) < 2 || (args.length - startIdx) % 2 !== 0) return null
+        const pairs = []
+        for (let i = startIdx; i < args.length; i += 2) {
+            const crg = parseRangeExpr(args[i])
+            const cv = resolveCritExpr(args[i + 1])
+            if (!crg || cv === undefined) return null
+            pairs.push({ rg: crg, crit: cv })
+        }
+        const refBox = valRg ? valRg.box : pairs[0].rg.box
+        if (pairs.some((p) => p.rg.box.rows !== refBox.rows || p.rg.box.cols !== refBox.cols)) return null
+        let hits = 0
+        let sum = 0
+        let numHits = 0
+        let maxV = -Infinity
+        let minV = Infinity
+        for (let r = 0; r < refBox.rows; r++) {
+            for (let c = 0; c < refBox.cols; c++) {
+                let ok = true
+                for (const p of pairs) {
+                    if (!matchExcelCrit((p.rg.mat[r] || [])[c], p.crit)) { ok = false; break }
+                }
+                if (!ok) continue
+                hits++
+                if (hasVal) {
+                    const vv = (valRg.mat[r] || [])[c]
+                    if (typeof vv === 'number' && Number.isFinite(vv)) {
+                        sum += vv; numHits++
+                        if (vv > maxV) maxV = vv
+                        if (vv < minV) minV = vv
+                    }
+                }
+            }
+        }
+        if (fn === 'COUNTIFS') rawVal = hits
+        else if (fn === 'SUMIFS') rawVal = sum
+        else if (fn === 'MAXIFS') rawVal = numHits > 0 ? maxV : 0
+        else if (fn === 'MINIFS') rawVal = numHits > 0 ? minV : 0
+        else { if (!numHits) return null; rawVal = sum / numHits }
+    }
+
+    if (rawVal === null || !Number.isFinite(rawVal)) return null
+    if (roundDigits !== null) {
+        const f = 10 ** roundDigits
+        rawVal = Math.round(rawVal * f) / f
+    }
+    return { expected: rawVal, allowBlankFallback }
+}
+
+export function auditFormulaSemantics(ws, pb, formulasMatrix, valuesMatrix) {
+    const issues = []
+    const referencedColumns = []
+    const seenRefCols = new Set()
+    const structCache = new Map()
+    const rangeCache = new Map()
+    const curName = sheetName(ws)
+    const maxCells = 80
+    let inspected = 0
+    let recomputedChecked = 0
+    let recomputedMatched = 0
+
+    const getStruct = (targetWs) => {
+        const bLbl = (() => { try { return bookLabel(bookOfSheet(targetWs)) } catch { return '' } })()
+        const key = `${bLbl}|${sheetName(targetWs) || '_cur'}`
+        if (structCache.has(key)) return structCache.get(key)
+        let st = null
+        try {
+            const ub = usedBounds(targetWs)
+            st = { bounds: ub, ...detectSheetStructure(targetWs, ub) }
+        } catch { st = null }
+        structCache.set(key, st)
+        return st
+    }
+
+    const resolveRefWs = (refSheet, refBook) => {
+        if (refBook) {
+            try { return sheetIn(bookByName(refBook), refSheet || '') } catch { return null }
+        }
+        if (!refSheet || refSheet === curName) return ws
+        try { return sheetIn(bookOfSheet(ws), refSheet) } catch {
+            try { return sheet(refSheet) } catch { return null }
+        }
+    }
+
+    const isNumericVal = (v) => (typeof v === 'number' && Number.isFinite(v)) ||
+        (typeof v === 'string' && v.trim() !== '' && /^-?\d+(?:\.\d+)?%?$/.test(v.trim()))
+
+    const readLeftLabel = (rIdx, cIdx) => {
+        if (cIdx <= 1) return ''
+        try {
+            const v = cellAt(ws, rIdx, cIdx - 1).Value2
+            return (v === null || v === undefined) ? '' : String(v).trim()
+        } catch { return '' }
+    }
+
+    const colHeaderMatchScore = (phrase, colName) => {
+        if (!phrase || !colName) return 0
+        const p = phrase.replace(/\s+/g, '')
+        const h = colName.replace(/\s+/g, '')
+        if (!p || !h) return 0
+        if (p === h) return 100
+        if (h.includes(p)) return 80 + p.length
+        if (p.includes(h) && h.length >= 2) return 70 + h.length
+        return 0
+    }
+
+    const rows = Array.isArray(formulasMatrix) ? formulasMatrix : []
+    const vals = Array.isArray(valuesMatrix) ? valuesMatrix : []
+    const seenIssueKeys = new Set()
+    const pushIssue = (item) => {
+        const k = `${item.kind}|${item.ref || item.source || ''}|${item.suggestedCol || item.suggestedRange || ''}`
+        if (seenIssueKeys.has(k) && issues.length >= 1) return
+        seenIssueKeys.add(k)
+        if (issues.length < 12) issues.push(item)
+    }
+
+    for (let i = 0; i < rows.length && inspected < maxCells; i++) {
+        const fRow = rows[i] || []
+        const vRow = vals[i] || []
+        for (let j = 0; j < fRow.length && inspected < maxCells; j++) {
+            const f = fRow[j]
+            if (typeof f !== 'string' || !f.trimStart().startsWith('=')) continue
+            inspected++
+            const rowNum = pb.row1 + i
+            const colNum = pb.col1 + j
+            const cell = cellRef(rowNum, colNum)
+            const val = vRow[j]
+
+            // 1) 单格引用得 0 或空值且源格为空（WPS 常把引空显示为 0，部分宿主显示为空）
+            const sm = SINGLE_CELL_LINK_RE.exec(f)
+            if (sm && (val === 0 || isBlankValue(val))) {
+                const refSheet = sm[1] ? sm[1].replace(/''/g, "'") : (sm[2] || '')
+                const colL = sm[3].toUpperCase()
+                const rN = Number(sm[4])
+                const refWs = resolveRefWs(refSheet, '')
+                if (refWs) {
+                    try {
+                        const srcVal = cellAt(refWs, rN, colToNum(colL)).Value2
+                        if (isBlankValue(srcVal)) {
+                            const refStr = `${refSheet ? `${refSheet}!` : ''}${colL}${rN}`
+                            pushIssue({
+                                kind: 'zeroFromBlankRef',
+                                cell,
+                                formula: f,
+                                source: refStr,
+                                message: `${cell} (${f}) 算出 0 是因为源格 ${refStr} 为空（疑似引用了表头/权重/空行）；可改从实际数据首行起引，或写 =IF(${refStr}="","",${refStr})`
+                            })
+                        }
+                    } catch { /* ignore */ }
+                }
+            }
+
+            // 2) 解析全部引用（跨表列回显 + 聚合区间语义检查）
+            const refs = formulaRefs(f, curName)
+            const isAgg = AGG_FN_RE.test(f)
+            const leftLabel = isAgg ? readLeftLabel(rowNum, colNum) : ''
+            const metricPhrase = leftLabel ? leftLabel.replace(METRIC_PREFIX_RE, '').trim() : ''
+
+            for (const ref of refs) {
+                const refWs = resolveRefWs(ref.sheet, ref.book)
+                if (!refWs) continue
+                const st = getStruct(refWs)
+                if (!st) continue
+
+                const refColLetter = numToCol(ref.col1)
+                const refColObj = (st.columns || []).find((c) => c.col === ref.col1)
+                const isCross = ref.sheet && ref.sheet !== curName
+
+                // 回显跨表引用列真实表头与数据范围
+                if (isCross && !seenRefCols.has(`${ref.sheet}!${refColLetter}`) && referencedColumns.length < 12) {
+                    seenRefCols.add(`${ref.sheet}!${refColLetter}`)
+                    referencedColumns.push({
+                        ref: `${ref.sheet}!${refColLetter}`,
+                        header: refColObj?.name || '',
+                        dataRows: `${st.dataStartRow}~${st.dataEndRow}`
+                    })
+                }
+
+                // 仅对纵向一维聚合区间检查「表头/权重混入」「漏引相邻数据」「串列」
+                if (!isAgg || ref.col1 !== ref.col2 || ref.row2 <= ref.row1) continue
+                const refPrefix = ref.sheet ? `${ref.sheet}!` : ''
+                const refDisp = `${refPrefix}${refColLetter}${ref.row1}:${refColLetter}${ref.row2}`
+
+                // 3) 疑似把表头/权重/空行纳入聚合区间（如 AF7=5 混入 MIN(AF7:AF23)）
+                if (ref.row1 < st.dataStartRow && ref.row2 >= st.dataStartRow) {
+                    let firstVal = ''
+                    try {
+                        const rawFirst = cellAt(refWs, ref.row1, ref.col1).Value2
+                        firstVal = isBlankValue(rawFirst) ? '空' : String(rawFirst).slice(0, 20)
+                    } catch { firstVal = '?' }
+                    pushIssue({
+                        kind: 'suspectHeaderRowIncluded',
+                        cell,
+                        formula: f,
+                        ref: refDisp,
+                        firstRowValue: firstVal,
+                        dataStartRow: st.dataStartRow,
+                        suggestedRange: `${refPrefix}${refColLetter}${st.dataStartRow}:${refColLetter}${ref.row2}`,
+                        message: `${cell} (${f}) 首行 ${refPrefix}${refColLetter}${ref.row1}（值=${firstVal}）疑似表头/权重/空行（探测真实数据从第 ${st.dataStartRow} 行开始），会导致 MIN/AVERAGE 失真，建议改从第 ${st.dataStartRow} 行起引`
+                    })
+                } else {
+                    try {
+                        const firstV = cellAt(refWs, ref.row1, ref.col1).Value2
+                        const secondV = cellAt(refWs, ref.row1 + 1, ref.col1).Value2
+                        if (typeof firstV === 'string' && !isNumericVal(firstV) && firstV.trim() && isNumericVal(secondV)) {
+                            pushIssue({
+                                kind: 'suspectHeaderRowIncluded',
+                                cell,
+                                formula: f,
+                                ref: refDisp,
+                                firstRowValue: firstV.trim().slice(0, 20),
+                                dataStartRow: ref.row1 + 1,
+                                suggestedRange: `${refPrefix}${refColLetter}${ref.row1 + 1}:${refColLetter}${ref.row2}`,
+                                message: `${cell} (${f}) 首行 ${refPrefix}${refColLetter}${ref.row1} 是文本「${firstV.trim().slice(0, 16)}」，疑似误包含表头，建议改从第 ${ref.row1 + 1} 行起引`
+                            })
+                        }
+                    } catch { /* ignore */ }
+                }
+
+                // 4) 漏引相邻数据行（避免 WPS 绿三角「公式引用区域的旁边，还有其他数字未被引用」）
+                const maxProbeRow = Math.min(st.bounds.row2 || ref.row2, ref.row2 + 5)
+                let extEnd = ref.row2
+                if (maxProbeRow > ref.row2) {
+                    const belowRows = maxProbeRow - ref.row2
+                    try {
+                        const bBox = { row1: ref.row2 + 1, col1: ref.col1, row2: maxProbeRow, col2: ref.col1, rows: belowRows, cols: 1 }
+                        const belowMat = readMatrix(refWs, refWs.Range(boxAddr(bBox)), bBox, 'value', belowRows)
+                        for (let k = 0; k < belowMat.length; k++) {
+                            const rCheck = ref.row2 + 1 + k
+                            // 绝不把公式自身所在格当作漏引相邻格（例如 B11 写 =SUM(B2:B10)）
+                            if ((!ref.sheet || ref.sheet === curName) && rCheck === rowNum && ref.col1 === colNum) break
+                            const cv = (belowMat[k] || [])[0]
+                            if (isBlankValue(cv) || !isNumericVal(cv)) break
+                            // 跳过「合计/平均/总计」等汇总行
+                            let rowHead = ''
+                            try {
+                                const hCols = Math.min(3, ref.col1 - 1)
+                                if (hCols >= 1) {
+                                    for (let hc = 1; hc <= hCols; hc++) {
+                                        const hv = cellAt(refWs, rCheck, hc).Value2
+                                        if (typeof hv === 'string' && hv.trim()) { rowHead = hv.trim(); break }
+                                    }
+                                }
+                            } catch { /* ignore */ }
+                            if (rowHead && SEM_SUMMARY_LABEL_RE.test(rowHead)) break
+                            extEnd = rCheck
+                        }
+                    } catch { /* ignore */ }
+                }
+                if (extEnd > ref.row2) {
+                    const omitStart = ref.row2 + 1
+                    const omitDisp = `${refPrefix}${refColLetter}${omitStart}${extEnd > omitStart ? `:${refColLetter}${extEnd}` : ''}`
+                    const recStart = Math.max(ref.row1, st.dataStartRow)
+                    const recDisp = `${refPrefix}${refColLetter}${recStart}:${refColLetter}${extEnd}`
+                    pushIssue({
+                        kind: 'omittedAdjacentData',
+                        cell,
+                        formula: f,
+                        ref: refDisp,
+                        omittedRange: omitDisp,
+                        suggestedRange: recDisp,
+                        message: `${cell} (${f}) 漏引了相邻数据 ${omitDisp}（真实连续数据到第 ${extEnd} 行），WPS 会报「公式未包括相邻单元格」，建议改为 ${recDisp}`
+                    })
+                } else if (ref.row1 > st.dataStartRow && ref.row2 <= st.dataEndRow && st.dataStartRow >= 2) {
+                    // 也检查上方是否漏引了 dataStartRow..row1-1 之间的真实数据行
+                    try {
+                        const prevVal = cellAt(refWs, ref.row1 - 1, ref.col1).Value2
+                        const isSelfAbove = (!ref.sheet || ref.sheet === curName) && (ref.row1 - 1) === rowNum && ref.col1 === colNum
+                        if (!isSelfAbove && isNumericVal(prevVal)) {
+                            const omitDisp = `${refPrefix}${refColLetter}${st.dataStartRow}:${refColLetter}${ref.row1 - 1}`
+                            const recDisp = `${refPrefix}${refColLetter}${st.dataStartRow}:${refColLetter}${ref.row2}`
+                            pushIssue({
+                                kind: 'omittedAdjacentData',
+                                cell,
+                                formula: f,
+                                ref: refDisp,
+                                omittedRange: omitDisp,
+                                suggestedRange: recDisp,
+                                message: `${cell} (${f}) 上方可能漏引了数据行 ${omitDisp}（真实数据从第 ${st.dataStartRow} 行开始），建议改为 ${recDisp}`
+                            })
+                        }
+                    } catch { /* ignore */ }
+                }
+
+                // 5) 左侧指标标签与跨表引用列真实表头错列检查（如 D7="最低平时总成绩" 但 E7 引了 AF「平时互动成绩」而非 AG「平时总成绩」）
+                // 条件汇总/查找公式（SUMIF/COUNTIF/AVERAGEIF/SUMIFS/VLOOKUP/INDEX/MATCH）的左侧格通常是类别键（如「销售板块」），不做列名串列校验
+                const isConditionalOrLookup = /\b(SUMIFS?|COUNTIFS?|AVERAGEIFS?|VLOOKUP|HLOOKUP|INDEX|MATCH)\s*\(/i.test(f)
+                if (isCross && !isConditionalOrLookup && metricPhrase && metricPhrase.length >= 2 && refColObj && refColObj.name) {
+                    const curScore = colHeaderMatchScore(metricPhrase, refColObj.name)
+                    if (curScore === 0) {
+                        let best = null
+                        let bestScore = 0
+                        for (const c of (st.columns || [])) {
+                            if (!c.name || c.col === ref.col1) continue
+                            const sc = colHeaderMatchScore(metricPhrase, c.name)
+                            if (sc > bestScore) { bestScore = sc; best = c }
+                        }
+                        if (best && bestScore >= 70) {
+                            pushIssue({
+                                kind: 'columnMismatch',
+                                cell,
+                                formula: f,
+                                label: leftLabel,
+                                referencedCol: `${ref.sheet}!${refColLetter}`,
+                                referencedHeader: refColObj.name,
+                                suggestedCol: `${ref.sheet}!${best.colLetter}`,
+                                suggestedHeader: best.name,
+                                message: `${cell} 左侧标签为「${leftLabel}」，但公式引用了 ${ref.sheet}!${refColLetter}（真实表头「${refColObj.name}」），疑似串列！表 ${ref.sheet} 中更匹配的是 ${best.colLetter}（「${best.name}」）`
+                            })
+                        }
+                    }
+                }
+            }
+
+            // 6) 抽样独立 JS 回算交叉验证（抓出老版 WPS 静默算错 / 缓存未刷新 / 隐性降级）
+            if (recomputedChecked < 6 && !(typeof val === 'string' && ERR_RE.test(val))) {
+                try {
+                    const rc = recomputeSimpleFormula(ws, f, resolveRefWs, rangeCache)
+                    if (rc !== null) {
+                        recomputedChecked++
+                        const actualNum = isBlankValue(val) ? null : Number(val)
+                        const tol = Math.max(1e-4, Math.abs(rc.expected) * 1e-4)
+                        if (actualNum === null) {
+                            if (Math.abs(rc.expected) > tol && !rc.allowBlankFallback) {
+                                pushIssue({
+                                    kind: 'valueMismatch',
+                                    cell,
+                                    formula: f,
+                                    actual: val ?? '',
+                                    expected: Number(rc.expected.toFixed(6)),
+                                    message: `${cell} (${f}) 计算结果为空，但 JS 独立回算为 ${Number(rc.expected.toFixed(4))}（疑似未重算或函数在当前宿主静默降级）`
+                                })
+                            } else {
+                                recomputedMatched++
+                            }
+                        } else if (Number.isFinite(actualNum) && Math.abs(actualNum - rc.expected) > tol) {
+                            pushIssue({
+                                kind: 'valueMismatch',
+                                cell,
+                                formula: f,
+                                actual: actualNum,
+                                expected: Number(rc.expected.toFixed(6)),
+                                delta: Number((actualNum - rc.expected).toFixed(6)),
+                                message: `${cell} (${f}) 宿主结果 ${actualNum} 与 JS 独立回算 ${Number(rc.expected.toFixed(4))} 不一致（差值 ${Number((actualNum - rc.expected).toFixed(4))}，疑似隐性降级或缓存过期，请 recalculate 复核）`
+                            })
+                        } else {
+                            recomputedMatched++
+                        }
+                    }
+                } catch { /* 抽样回算异常不影响主流程 */ }
+            }
+        }
+    }
+
+    return { issues, referencedColumns, recomputedChecked, recomputedMatched }
 }
 
 
@@ -197,7 +829,7 @@ export function probeFormulaHealth(ws, pb, totalRows = 0) {
  * WPS 会把它算成 #REF!，或者下次打开时弹「更新链接」并把值定住。
  * 工具本身不该替用户打开文件，但必须当场说清「这条公式依赖哪本簿、开没开」。
  */
-export const EXTERNAL_REF_RE = /\[([^\[\]]+\.(?:xlsx|xlsm|xlsb|xls|et|csv))\]/gi
+const EXTERNAL_REF_RE = /\[([^\[\]]+?)\]\s*(?:[^'!"\[\],()=+\-*/^&<>%\s:!]+!|'(?:''|[^'])+'!)/gi
 
 /**
  * @param {Array<Array>} matrix 待写入的二维数据
@@ -210,8 +842,10 @@ export function externalRefAudit(matrix, opt = {}) {
     for (const row of (matrix || [])) {
         for (const v of (row || [])) {
             if (typeof v !== 'string' || !v.trimStart().startsWith('=')) continue
-            for (const m of v.matchAll(EXTERNAL_REF_RE)) {
-                const name = String(m[1])
+            const stripped = v.replace(/"(?:""|[^"])*"/g, '""')
+            for (const m of stripped.matchAll(EXTERNAL_REF_RE)) {
+                const name = String(m[1]).trim()
+                if (!name) continue
                 found.set(name, (found.get(name) || 0) + 1)
             }
             for (const ref of formulaRefs(v, '')) if (ref.book) refs.push(ref)
@@ -269,7 +903,7 @@ export function externalRefAudit(matrix, opt = {}) {
 }
 
 
-export const REF_CELL = '\\$?[A-Z]{1,3}\\$?\\d{1,7}'
+const REF_CELL = '\\$?[A-Z]{1,3}\\$?\\d{1,7}'
 
 
 /**
@@ -288,7 +922,7 @@ export function formulaRefs(formula, defaultSheet = '') {
     /* 去掉字符串字面量：`="A1"` 不是引用 */
     const clean = text.replace(/"(?:[^"]|"")*"/g, '""')
     const re = new RegExp(
-        `(?:\\[([^\\]]+)\\])?\\s*(?:'([^']+)'|([^'!"\\[\\],()=+\\-*/^&<>%\\s:!]+))!\\s*(${REF_CELL})(?::(${REF_CELL}))?` +
+        `(?:\\[([^\\]]+)\\])?\\s*(?:'((?:''|[^'])+)'|([^'!"\\[\\],()=+\\-*/^&<>%\\s:!]+))!\\s*(${REF_CELL})(?::(${REF_CELL}))?` +
         `|(${REF_CELL})(?::(${REF_CELL}))?`,
         'g'
     )
@@ -315,12 +949,21 @@ export function formulaRefs(formula, defaultSheet = '') {
         const a = parseRefToken(aTok)
         if (!a) continue
         const b = bTok ? parseRefToken(bTok) : null
-        const sheet = qualified ? String(m[2] || m[3] || '') : defaultSheet
+        let book = qualified ? String(m[1] || '') : ''
+        let sheet = qualified ? String(m[2] ? m[2].replace(/''/g, "'") : (m[3] || '')) : defaultSheet
+        // 兼容 Excel/WPS 标准跨簿单引号写法：'[学院A.xlsx]行管'!A1（[book] 在单引号内部）
+        if (qualified && !book && sheet.startsWith('[')) {
+            const bm = /^\[([^\]]+)\](.*)$/.exec(sheet)
+            if (bm) {
+                book = bm[1].trim()
+                sheet = bm[2]
+            }
+        }
         out.push({
             raw: m[0].trim(),
-            book: qualified ? String(m[1] || '') : '',
+            book,
             sheet,
-            sameSheet: !qualified || (!!defaultSheet && sheet === defaultSheet),
+            sameSheet: !qualified || (!book && !!defaultSheet && sheet === defaultSheet),
             /* 统一成不带 $ 的 A1 记法：下游按 address 去重/回填时才不会把 $D$2 与 D2 当两处 */
             addr: (b ? `${aTok}:${bTok}` : aTok).replace(/\$/g, ''),
             row1: Math.min(a.row, b ? b.row : a.row),
@@ -334,7 +977,7 @@ export function formulaRefs(formula, defaultSheet = '') {
 
 
 /** 引用是否落在某个区域内（同一张表才算）。 */
-export function refHitsBox(ref, box, boxSheet, refSheet, targetBook, formulaBook) {
+function refHitsBox(ref, box, boxSheet, refSheet, targetBook, formulaBook) {
     if (String(refSheet || '') !== String(boxSheet || '')) return false
     /*
      * 裸 `汇总!A3`（没写簿名）指的是**公式所在簿**的汇总，不是目标簿的。
@@ -348,7 +991,7 @@ export function refHitsBox(ref, box, boxSheet, refSheet, targetBook, formulaBook
 
 
 /** 前驱：这个格子依赖谁。 */
-export function precedentsOf(ws, b, ctx) {
+function precedentsOf(ws, b, ctx) {
     const formulas = readMatrix(ws, ws.Range(boxAddr(b)), b, 'formula', Math.min(b.rows, 200))
     const cells = []
     const refs = new Map()
@@ -397,7 +1040,7 @@ export function precedentsOf(ws, b, ctx) {
 
 
 /** 后继：谁引用了这个区域。 */
-export function dependentsOf(b, ctx) {
+function dependentsOf(b, ctx) {
     /*
      * 默认 all：dependents 回答的是「改这张表会波及谁」，跨簿引用恰恰是主战场。
      * 只扫目标簿时，另一本簿里的 `=SUM([本簿]汇总!…)` 会整条漏掉，而回执看起来
@@ -501,7 +1144,7 @@ export function dependentsOf(b, ctx) {
                     indirectFormulas++
                     for (const ind of indirectInfo(f)) {
                         for (const rf of ind.refs) {
-                            const key = `${name}!${rf.text}`
+                            const key = `${curBookLabel}|${name}!${rf.text}`
                             let val = indirectCache.get(key)
                             if (val === undefined) {
                                 try { val = String(ws.Range(rf.text).Value2 ?? '').trim() } catch { val = '' }
@@ -663,7 +1306,7 @@ export function traceFormula(target, opt = {}) {
  *   ② 找出字面量里的区域尾巴（A:A），说明候选覆盖哪一列。
  * 不做字符串求值，也不假装这就是命中。
  */
-export function indirectInfo(formula) {
+function indirectInfo(formula) {
     const out = []
     const text = String(formula || '')
     const re = /INDIRECT\s*\(/gi

@@ -7,8 +7,12 @@ release/
 sessions/
 checkpoints/
 backup/
+tests/runs/
+bench/_*.css
 .pre-slim/
 *.log
+*.tmp
+*.bak
 .env
 .env.*
 agent-config.json
@@ -21,3 +25,6 @@ __pycache__/
 Thumbs.db
 .vscode/
 .idea/
+
+# Regenerable large test workbooks
+tests/种子表-中石油*.xlsx

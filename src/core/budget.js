@@ -29,14 +29,16 @@ export const SOFT_RATIO = 0.8
 export const COMPACT_RATIO = 0.58
 
 /**
- * token 估算。
- * 中文按 ~1.1 字符/token，ASCII 按 ~4 字符/token。
- * 这是保守估计，宁可高估也不要低估。
+ * token 估算（BPE 校准版）。
+ * 中文按 ~1.0 token/字，JSON 结构符号与数字按 ~0.34 token/字符（防止大表 JSON 被低估），
+ * 其余 ASCII 按 ~0.25 token/字符。
  */
 export function estimateTokens(text) {
     if (text == null) return 0
     const s = String(text)
+    if (!s) return 0
     let cjk = 0
+    let dense = 0
     let other = 0
     for (let i = 0; i < s.length; i++) {
         const code = s.charCodeAt(i)
@@ -48,11 +50,17 @@ export function estimateTokens(text) {
             (code >= 0xff00 && code <= 0xffef)
         ) {
             cjk++
+        } else if (
+            (code >= 48 && code <= 57) || // 0-9
+            code === 34 || code === 44 || code === 58 || // " , :
+            code === 91 || code === 93 || code === 123 || code === 125 // [ ] { }
+        ) {
+            dense++
         } else {
             other++
         }
     }
-    return Math.ceil(cjk * 1.1 + other / 4)
+    return Math.ceil(cjk * 1.0 + dense * 0.34 + other / 4)
 }
 
 /** 估算任意对象的 token（对象走 JSON 序列化）。 */
@@ -81,6 +89,8 @@ export class ContextBudget {
         this.compactRatio = Number.isFinite(opt.compactRatio) ? opt.compactRatio : COMPACT_RATIO
         this.tokenScale = 1
         this._calibrated = false
+        this.lastActualInputTokens = 0
+        this.peakTokens = 0
         this.parts = new Map()   // name -> { tokens, text, pinned }
         this.history = []        // 对话消息
     }
@@ -108,6 +118,8 @@ export class ContextBudget {
      */
     calibrate(actualPromptTokens, estimatedPromptTokens) {
         if (!Number.isFinite(actualPromptTokens) || actualPromptTokens <= 0) return this.tokenScale
+        this.lastActualInputTokens = Math.round(actualPromptTokens)
+        if (this.lastActualInputTokens > this.peakTokens) this.peakTokens = this.lastActualInputTokens
         if (!Number.isFinite(estimatedPromptTokens) || estimatedPromptTokens <= 0) return this.tokenScale
         const rawRatio = actualPromptTokens / estimatedPromptTokens
         const clamped = Math.min(1.8, Math.max(0.6, rawRatio))
@@ -120,10 +132,41 @@ export class ContextBudget {
         return this.tokenScale
     }
 
+    /**
+     * 把「缩放后目标总预算」换算成指定部分可用的「未缩放 raw token 额度」。
+     * 避免 scaled 目标直接与 raw token 比较导致压不回低水位。
+     */
+    rawBudgetFor(name, scaledTarget) {
+        const target = Number.isFinite(scaledTarget) ? scaledTarget : this.compactTarget
+        const availScaled = Math.max(0, target - this.usedWithout(name))
+        const scale = Number.isFinite(this.tokenScale) && this.tokenScale > 0 ? this.tokenScale : 1
+        return Math.max(1200, Math.floor(availScaled / scale))
+    }
+
+    /**
+     * 上游报 context_length_exceeded / 413 时自适应收紧预算上限，防止后续轮次继续撞墙。
+     */
+    shrinkLimitForOverflow(reportedMaxTokens = 0, currentTokens = 0) {
+        let next = this.limit
+        if (Number.isFinite(reportedMaxTokens) && reportedMaxTokens >= 4096) {
+            next = Math.min(next, Math.floor(reportedMaxTokens * 0.9))
+        } else {
+            const ref = Number.isFinite(currentTokens) && currentTokens > 0 ? Math.min(this.limit, currentTokens) : this.limit
+            next = Math.max(16000, Math.floor(ref * 0.78))
+        }
+        this.limit = Math.max(8000, next)
+        return this.limit
+    }
+
     /** 设置/覆盖一个常驻部分（如系统提示、工具定义）。 */
     set(name, text, opt = {}) {
+        const pinned = !!opt.pinned
+        const prev = this.parts.get(name)
+        if (prev && !prev.transient && prev.text === text && prev.pinned === pinned) {
+            return prev.tokens
+        }
         const tokens = estimateTokens(text)
-        this.parts.set(name, { tokens, text, pinned: !!opt.pinned })
+        this.parts.set(name, { tokens, text, pinned })
         return tokens
     }
 
@@ -173,10 +216,13 @@ export class ContextBudget {
         const rawTotal = partsSum + historyTokens
         out.rawTotal = rawTotal
         out.total = Math.round(rawTotal * this.tokenScale)
+        if (out.total > this.peakTokens) this.peakTokens = out.total
         out.limit = this.limit
         out.usage = this.limit > 0 ? out.total / this.limit : 0
         out.scale = this.tokenScale
         out.calibrated = this._calibrated
+        out.lastActualInputTokens = this.lastActualInputTokens
+        out.peakTokens = this.peakTokens
         out.watermark = this.watermark
         out.compactTarget = this.compactTarget
         return out
@@ -258,10 +304,15 @@ export class ContextBudget {
         return dropped
     }
 
-    /** 组装最终发给模型的消息列表。 */
+    /** 组装最终发给模型的消息列表（若存在长期记忆摘要 memory，单点并入 system 消息避免重复入账）。 */
     buildMessages(systemPrompt) {
         const messages = []
-        if (systemPrompt) messages.push({ role: 'system', content: systemPrompt })
+        const memPart = this.parts.get('memory')
+        const memText = memPart && typeof memPart.text === 'string' ? memPart.text.trim() : ''
+        const fullSystem = systemPrompt
+            ? (memText ? `${systemPrompt}\n\n【历史会话结构化摘要】\n${memText}` : systemPrompt)
+            : (memText ? `【历史会话结构化摘要】\n${memText}` : '')
+        if (fullSystem) messages.push({ role: 'system', content: fullSystem })
         for (const m of this.history) {
             messages.push({ role: m.role, content: m.content })
         }
@@ -273,6 +324,8 @@ export class ContextBudget {
         this.history = []
         this.tokenScale = 1
         this._calibrated = false
+        this.lastActualInputTokens = 0
+        this.peakTokens = 0
         for (const [name, p] of this.parts) {
             if (p.transient) this.parts.delete(name)
         }
@@ -293,6 +346,7 @@ export class ContextBudget {
  * @param {*} value 工具返回值
  * @param {object} [opt]
  * @param {number} [opt.maxChars] 最大字符数
+ * @param {number} [opt.hardMaxChars] 单条结果绝对字符上限（不高于窗口 22%）
  */
 export function truncateToolResult(value, opt = {}) {
     /*
@@ -306,7 +360,9 @@ export function truncateToolResult(value, opt = {}) {
     const declared = value && typeof value === 'object' && Number.isFinite(value._maxChars)
         ? Math.floor(value._maxChars)
         : 0
-    const maxChars = Math.max(opt.maxChars ?? 4000, declared)
+    const rawMax = Math.max(opt.maxChars ?? 4000, declared)
+    const hardCap = Number.isFinite(opt.hardMaxChars) && opt.hardMaxChars > 0 ? Math.floor(opt.hardMaxChars) : Infinity
+    const maxChars = Math.min(rawMax, hardCap)
     if (typeof value === 'string') {
         if (value.length <= maxChars) return value
         const head = value.slice(0, Math.floor(maxChars * 0.7))
@@ -343,7 +399,10 @@ function safeStringify(v) {
  * 于是「有哪些表」这个唯一该由它回答的问题，变成了必须猜。
  * 这些键最多保留 200 项（足够真实工作簿），超过才省略并标注。
  */
-const STRUCT_KEYS = new Set(['sheets', 'allSheets', 'sheetMeta', 'books', 'bookList', 'names', 'columns'])
+const STRUCT_KEYS = new Set([
+    'sheets', 'allSheets', 'sheetMeta', 'books', 'bookList', 'names', 'columns',
+    'issuesSummary', 'entries', 'footerPreviews', 'unupdatedPageFields', 'conflicts'
+])
 const STRUCT_MAX = 200
 
 function shrinkStruct(out) {
@@ -414,7 +473,22 @@ function shrinkValue(input, maxChars) {
     const out = { ...input }
 
     /*
-     * ① 大数组：values / rows / results / columns …
+     * ① 先对 batch 的 results 做每步摘要（保留全部步骤结论），再决定是否裁剪其他大数组，
+     *    避免 7+ 步的 batch 还没摘要就被外层 arrayKeys 一刀砍到只剩 4 步。
+     */
+    if (Array.isArray(out.results) && safeStringify(out).length > maxChars) {
+        out.results = out.results.map((r) => (r && typeof r === 'object'
+            ? {
+                step: r.step, tool: r.tool, ok: r.ok,
+                ...(r.error ? { error: String(r.error).slice(0, 240) } : {}),
+                ...(r.result !== undefined ? { result: digestValue(r.result) } : {}),
+                ...(r.replay ? { replay: r.replay } : {})
+            }
+            : r))
+    }
+
+    /*
+     * ② 大数组：values / rows / columns …
      *    values 是最常见的「大头」，一次只留前几行，并明确标示被省略。
      */
     const arrayKeys = Object.keys(out)
@@ -424,7 +498,8 @@ function shrinkValue(input, maxChars) {
     for (const k of arrayKeys) {
         const arr = out[k]
         if (safeStringify(out).length <= maxChars) break
-        const keep = k === 'values' || k === 'rows' ? 3 : 4
+        const keep = k === 'values' || k === 'rows' ? 3 : (k === 'results' ? 8 : 4)
+        if (arr.length <= keep) continue
         out[k] = [...arr.slice(0, keep), `…（共 ${arr.length} 项，已省略 ${arr.length - keep} 项）`]
         if (k === 'values') {
             out.valuesTruncated = true
@@ -442,11 +517,7 @@ function shrinkValue(input, maxChars) {
      */
     if (safeStringify(out).length > maxChars) shrinkStruct(out)
 
-    // ② batch 的每步结果：保留「数据摘要」，而不是只留成败
-    //
-    // 以前这里直接删掉 result 详情 —— 4 个 profile 装进 batch，模型只收到
-    // 「4 成功 0 失败」，表格数据全丢，等于白跑一轮（还得逐表重读）。
-    // 现在把每步结果压成摘要：table 留前 20 行、values 留前 8 行、标量字段全留。
+    // ③ 若前面未触发（或压缩后仍略超），再对 results 兜底摘要一次
     if (Array.isArray(out.results) && safeStringify(out).length > maxChars) {
         out.results = out.results.map((r) => (r && typeof r === 'object'
             ? {

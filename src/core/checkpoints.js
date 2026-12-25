@@ -5,21 +5,13 @@
  * 当以纯静态预览或 `?mock=1` 离线方式打开时，自动回落到本地存储 + 内存缓存（最多 12 条）。
  */
 
-import { serviceBase, loadConfig } from './config.js'
+import { serviceBase } from './config.js'
+import { serviceRequest } from './http-client.js'
 
 const TIMEOUT = 8000
 const LOCAL_KEY = 'agent_checkpoints_local_v1'
 const LOCAL_CAP = 12
 const memStore = new Map()
-
-function headers() {
-    const h = { 'Content-Type': 'application/json' }
-    try {
-        const t = loadConfig().api?.token
-        if (t) h.Authorization = `Bearer ${t}`
-    } catch { /* ignore */ }
-    return h
-}
 
 function canUseServer() {
     return !!serviceBase()
@@ -62,19 +54,29 @@ function writeLocalAll(list) {
 }
 
 function metaOf(cp) {
+    const isWord = cp.kind === 'word'
     const names = Array.isArray(cp.sheetNames)
         ? cp.sheetNames
         : (Array.isArray(cp.sheets) ? cp.sheets.map((s) => s.name) : [])
     return {
         id: cp.id,
-        label: cp.label || '工作簿存档',
+        kind: isWord ? 'word' : 'sheet',
+        label: cp.label || (isWord ? '文档存档' : '工作簿存档'),
         source: cp.source || 'manual',
         doc: cp.doc || '',
         activeSheet: cp.activeSheet || '',
         createdAt: cp.createdAt || new Date().toISOString(),
-        sheetCount: Number(cp.sheetCount) || names.length,
-        sheetNames: names,
-        totalCells: Number(cp.totalCells) || 0,
+        sheetCount: isWord ? 0 : (Number(cp.sheetCount) || names.length),
+        sheetNames: isWord ? [] : names,
+        totalCells: isWord ? 0 : (Number(cp.totalCells) || 0),
+        ...(isWord ? {
+            paragraphs: Number(cp.paragraphs) || (Array.isArray(cp.items) ? cp.items.length : 0),
+            words: Number(cp.words) || 0,
+            tablesCount: Number(cp.tablesCount) || (Array.isArray(cp.tables) ? cp.tables.length : 0),
+            tocsCount: Number(cp.tocCount ?? cp.tocsCount) || (Array.isArray(cp.tocs) ? cp.tocs.length : 0),
+            bookmarksCount: Number(cp.bookmarksCount) || (Array.isArray(cp.bookmarks) ? cp.bookmarks.length : 0)
+        } : {}),
+        sizeBytes: Number(cp.sizeBytes) || 0,
         partial: !!cp.partial,
         pinned: !!cp.pinned,
         prompt: cp.prompt || '',
@@ -83,10 +85,15 @@ function metaOf(cp) {
     }
 }
 
-function listLocal(doc = '') {
+function listLocal(doc = '', kind = '') {
     const all = readLocalAll()
     const d = String(doc || '').trim()
-    const filtered = d ? all.filter((c) => !c.doc || c.doc === d) : all
+    const k = kind === 'word' || kind === 'sheet' ? kind : ''
+    const filtered = all.filter((c) => {
+        if (k && (c.kind === 'word' ? 'word' : 'sheet') !== k) return false
+        if (d && c.doc && c.doc !== d) return false
+        return true
+    })
     return {
         checkpoints: filtered.map(metaOf),
         total: filtered.length,
@@ -96,53 +103,41 @@ function listLocal(doc = '') {
 }
 
 async function request(path, opt = {}) {
-    const base = serviceBase()
-    if (!base) throw new Error('LOCAL_ONLY')
-
-    const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null
-    const timer = ctrl ? setTimeout(() => ctrl.abort(), TIMEOUT) : null
     try {
-        const res = await fetch(`${base}${path}`, {
+        return await serviceRequest(path, {
             ...opt,
-            headers: { ...headers(), ...(opt.headers || {}) },
-            signal: ctrl ? ctrl.signal : undefined
+            timeout: TIMEOUT,
+            unavailableMessage: 'LOCAL_ONLY',
+            requireJsonBody: true
         })
-        const text = await res.text()
-        let body = null
-        try { body = text ? JSON.parse(text) : null } catch { body = null }
-        // Vite 等静态预览服务器无 /api/checkpoints 路由时会返回 404 或 HTML fallback（HTTP 200 但非 JSON）
-        if (res.status === 404 || !body || typeof body !== 'object') {
-            throw new Error('NO_API_ROUTE')
-        }
-        if (!res.ok || body.ok === false) {
-            throw new Error(body.error || `HTTP ${res.status}`)
-        }
-        return body && body.result !== undefined ? body.result : body
     } catch (err) {
         if (err?.message === 'LOCAL_ONLY' || err?.message === 'NO_API_ROUTE' ||
             /Failed to fetch|NetworkError|abort/i.test(String(err?.message || ''))) {
             err._fallback = true
         }
         throw err
-    } finally {
-        if (timer) clearTimeout(timer)
     }
 }
 
-/** 列出当前文档的检查点元信息。 */
-export async function fetchCheckpointList(doc = '') {
-    if (!canUseServer()) return listLocal(doc)
+/** 列出当前文档的检查点元信息（可选按 kind='sheet'|'word' 过滤）。 */
+export async function fetchCheckpointList(doc = '', kind = '') {
+    const k = kind === 'word' || kind === 'sheet' ? kind : ''
+    if (!canUseServer()) return listLocal(doc, k)
     try {
-        const qs = doc ? `?doc=${encodeURIComponent(doc)}` : ''
+        const params = new URLSearchParams()
+        if (doc) params.set('doc', doc)
+        if (k) params.set('kind', k)
+        const qs = params.toString() ? `?${params.toString()}` : ''
         const out = await request(`/api/checkpoints${qs}`)
         return {
             checkpoints: Array.isArray(out?.checkpoints) ? out.checkpoints : [],
             total: Number(out?.total) || 0,
             allTotal: Number(out?.allTotal) || Number(out?.total) || 0,
+            counts: out?.counts || null,
             info: out?.info || null
         }
     } catch (err) {
-        if (err?._fallback) return listLocal(doc)
+        if (err?._fallback) return listLocal(doc, k)
         throw err
     }
 }
@@ -178,7 +173,7 @@ export async function saveCheckpoint(checkpoint) {
     return {
         saved: true,
         checkpoint: metaOf(checkpoint),
-        list: listLocal(checkpoint.doc)
+        list: listLocal(checkpoint.doc, checkpoint.kind)
     }
 }
 
@@ -201,16 +196,16 @@ export async function updateCheckpoint(id, patch = {}) {
     if (patch.writes !== undefined) item.writes = String(patch.writes).slice(0, 120)
     if (patch.pinned !== undefined) item.pinned = !!patch.pinned
     writeLocalAll(all)
-    return { checkpoint: metaOf(item), list: listLocal(item.doc) }
+    return { checkpoint: metaOf(item), list: listLocal(patch.doc || item.doc, patch.kind || item.kind) }
 }
 
 /** 删除单个检查点。 */
-export async function deleteCheckpoint(id, doc = '') {
+export async function deleteCheckpoint(id, doc = '', kind = '') {
     if (canUseServer()) {
         try {
             return await request('/api/checkpoints', {
                 method: 'POST',
-                body: JSON.stringify({ action: 'delete', id, doc })
+                body: JSON.stringify({ action: 'delete', id, doc, kind })
             })
         } catch (err) {
             if (!err?._fallback) throw err
@@ -218,18 +213,19 @@ export async function deleteCheckpoint(id, doc = '') {
     }
     const all = readLocalAll().filter((c) => c.id !== id)
     writeLocalAll(all)
-    return { deleted: true, id, list: listLocal(doc) }
+    return { deleted: true, id, list: listLocal(doc, kind) }
 }
 
-/** 清理检查点（默认保留置顶项）。 */
+/** 清理检查点（默认保留置顶项，支持按 doc 与 kind 过滤）。 */
 export async function clearCheckpoints(opt = {}) {
     const keepPinned = opt.keepPinned !== false
     const doc = String(opt.doc || '').trim()
+    const kind = opt.kind === 'word' || opt.kind === 'sheet' ? opt.kind : ''
     if (canUseServer()) {
         try {
             return await request('/api/checkpoints', {
                 method: 'POST',
-                body: JSON.stringify({ action: 'clear', doc, keepPinned })
+                body: JSON.stringify({ action: 'clear', doc, kind, keepPinned })
             })
         } catch (err) {
             if (!err?._fallback) throw err
@@ -237,11 +233,12 @@ export async function clearCheckpoints(opt = {}) {
     }
     const all = readLocalAll()
     const kept = all.filter((c) => {
+        const kindMatch = !kind || (c.kind === 'word' ? 'word' : 'sheet') === kind
         const docMatch = !doc || !c.doc || c.doc === doc
-        return !(docMatch && (!keepPinned || !c.pinned))
+        return !(kindMatch && docMatch && (!keepPinned || !c.pinned))
     })
     writeLocalAll(kept)
-    return { removed: all.length - kept.length, list: listLocal(doc) }
+    return { removed: all.length - kept.length, list: listLocal(doc, kind) }
 }
 
 /** 格式化存档时间戳（HH:mm 或 MM-DD HH:mm）。 */

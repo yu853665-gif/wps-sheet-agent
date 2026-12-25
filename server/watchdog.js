@@ -32,8 +32,9 @@ import { spawn } from 'node:child_process'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import net from 'node:net'
-import { existsSync, mkdirSync, openSync, closeSync, writeFileSync, writeSync, readFileSync, renameSync } from 'node:fs'
-import { LOG_DIR, LOG_FILE, PID_FILE, SUP_PID_FILE, STOP_FLAG, resolvePort } from './paths.js'
+import { existsSync, mkdirSync, openSync, closeSync, writeFileSync, writeSync, renameSync, unlinkSync } from 'node:fs'
+import { LOG_DIR, LOG_FILE, PID_FILE, SUP_PID_FILE, LOCK_FILE, STOP_FLAG, resolvePort } from './paths.js'
+import { readPid, isPidAlive as pidAlive, healthOk as checkPortHealth } from './utils.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const ROOT = join(__dirname, '..')
@@ -50,25 +51,6 @@ const log = (msg) => {
     // 再 process.stdout.write 一次会让每行出现两遍（排查时极易误判）。
     const line = `[watchdog ${new Date().toISOString().slice(11, 19)}] ${msg}\n`
     try { writeSync(fd, line) } catch { /* ignore */ }
-}
-
-function pidAlive(pid) {
-    if (!pid || pid <= 0) return false
-    try {
-        process.kill(pid, 0)
-        return true
-    } catch {
-        return false
-    }
-}
-
-function readPid(file) {
-    try {
-        const p = Number(readFileSync(file, 'utf8').trim())
-        return p > 0 ? p : 0
-    } catch {
-        return 0
-    }
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
@@ -98,9 +80,40 @@ if (existsSync(STOP_FLAG)) {
  */
 log(`boot: spawned by ppid=${process.ppid}, node=${process.version}, pid=${process.pid}`)
 log('boot: checking for an existing watchdog')
+
+/** 原子获取看门狗单实例锁，避免并发启动产生多个 watchdog。 */
+function acquireWatchdogLock() {
+    for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+            const lfd = openSync(LOCK_FILE, 'wx')
+            try { writeSync(lfd, String(process.pid)) } finally { closeSync(lfd) }
+            return true
+        } catch (err) {
+            if (!err || err.code !== 'EEXIST') return true
+            const holder = readPid(LOCK_FILE)
+            if (holder && holder !== process.pid && pidAlive(holder)) {
+                log(`lock held by alive watchdog (pid ${holder}) — this instance exits`)
+                return false
+            }
+            // 陈旧锁（原进程已退出）：清理后重试一次原子抢锁
+            try { unlinkSync(LOCK_FILE) } catch { /* ignore */ }
+        }
+    }
+    return false
+}
+
+function releaseWatchdogLock() {
+    try {
+        if (readPid(LOCK_FILE) === process.pid) unlinkSync(LOCK_FILE)
+    } catch { /* ignore */ }
+}
+
 const existing = readPid(SUP_PID_FILE)
 if (existing && existing !== process.pid && pidAlive(existing)) {
     log(`another watchdog is alive (pid ${existing}) — this instance exits`)
+    process.exit(0)
+}
+if (!acquireWatchdogLock()) {
     process.exit(0)
 }
 try { writeFileSync(SUP_PID_FILE + '.tmp', String(process.pid), 'utf8'); renameSync(SUP_PID_FILE + '.tmp', SUP_PID_FILE) } catch { /* ignore */ }
@@ -112,16 +125,7 @@ let fails = 0
 let spawns = 0
 let lastSpawnAt = 0
 
-async function healthOk(timeout = 4000) {
-    try {
-        const res = await fetch(`http://127.0.0.1:${PORT}/health`, {
-            signal: AbortSignal.timeout(timeout)
-        })
-        return res.ok
-    } catch {
-        return false
-    }
-}
+const healthOk = (timeout = 4000) => checkPortHealth(PORT, timeout)
 
 /**
  * 端口是否还在监听。
@@ -205,51 +209,57 @@ function spawnServer() {
     // 看门狗的卡死判定也盯着一个死 pid，非常隐蔽。
     // 不再为本子进程的 exit 事件单独重启：统一由下面的 tick 按「端口是否应答」
     // 判断。否则「子进程退出」与「探活失败」会各重启一次，撞端口。
-    child.on('error', (e) => log(`spawn server failed: ${e.message}`))
     log(`server spawned, pid=${child.pid}, port=${PORT} (spawn #${spawns})`)
 }
 
+let ticking = false
+
 async function tick() {
-    if (stopping) return
+    if (stopping || ticking) return
+    ticking = true
+    try {
+        // 用户主动停止 → 不再复活任何东西
+        if (existsSync(STOP_FLAG)) {
+            log('stop flag detected — shutting down')
+            stop('stop flag')
+            return
+        }
 
-    // 用户主动停止 → 不再复活任何东西
-    if (existsSync(STOP_FLAG)) {
-        log('stop flag detected — shutting down')
-        stop('stop flag')
-        return
+        if (await healthOk()) {
+            if (fails) log(`server is answering again (after ${fails} failed probes)`)
+            fails = 0
+            return
+        }
+
+        fails++
+        const pid = readPid(PID_FILE)
+        let alive = pidAlive(pid)
+
+        /*
+         * 先问端口：还在监听就说明进程活着，只是正忙。
+         * 这时候绝对不能杀 —— 用户正在表格上操作，杀掉等于把活干到一半掀桌子。
+         * 只有端口都没了（进程真死/僵死）才按原节奏清理。
+         */
+        const listening = await portListening()
+        const killAfter = listening ? 15 : 3   // 端口还在 → 给 45 秒；端口没了 → 9 秒
+
+        if (fails >= killAfter && alive) {
+            log(`no response for ${fails} probes (port ${listening ? 'listening' : 'closed'}) — killing pid=${pid}`)
+            try { process.kill(pid) } catch { /* ignore */ }
+            await sleep(600)
+            alive = false
+            fails = 2
+        }
+
+        // 起得太密会撞端口：4 秒内只尝试一次
+        if (Date.now() - lastSpawnAt < 4000) return
+        // 刚启动还没 listen 完，再给它时间
+        if (alive && fails < 3) return
+
+        spawnServer()
+    } finally {
+        ticking = false
     }
-
-    if (await healthOk()) {
-        if (fails) log(`server is answering again (after ${fails} failed probes)`)
-        fails = 0
-        return
-    }
-
-    fails++
-    const pid = readPid(PID_FILE)
-    const alive = pidAlive(pid)
-
-    /*
-     * 先问端口：还在监听就说明进程活着，只是正忙。
-     * 这时候绝对不能杀 —— 用户正在表格上操作，杀掉等于把活干到一半掀桌子。
-     * 只有端口都没了（进程真死/僵死）才按原节奏清理。
-     */
-    const listening = await portListening()
-    const killAfter = listening ? 15 : 3   // 端口还在 → 给 45 秒；端口没了 → 9 秒
-
-    if (fails >= killAfter && alive) {
-        log(`no response for ${fails} probes (port ${listening ? 'listening' : 'closed'}) — killing pid=${pid}`)
-        try { process.kill(pid) } catch { /* ignore */ }
-        await sleep(600)
-        fails = 2
-    }
-
-    // 起得太密会撞端口：4 秒内只尝试一次
-    if (Date.now() - lastSpawnAt < 4000) return
-    // 刚启动还没 listen 完，再给它时间
-    if (alive && fails < 3) return
-
-    spawnServer()
 }
 
 function stop(reason) {
@@ -265,7 +275,10 @@ process.on('SIGTERM', () => stop('SIGTERM'))
 process.on('SIGINT', () => stop('SIGINT'))
 process.on('uncaughtException', (e) => log(`uncaughtException: ${e?.stack || e}`))
 process.on('unhandledRejection', (e) => log(`unhandledRejection: ${e?.stack || e}`))
-process.on('exit', (code) => log(`watchdog exiting, code=${code}`))
+process.on('exit', (code) => {
+    releaseWatchdogLock()
+    log(`watchdog exiting, code=${code}`)
+})
 
 // 先探一次：服务已由别处启动时，本进程只做监控，不重复拉起
 tick()

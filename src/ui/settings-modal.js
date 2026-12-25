@@ -18,6 +18,7 @@ export function createSettingsModal(ctx) {
     const cfgLimit = $('cfgLimit')
     const cfgMaxRounds = $('cfgMaxRounds')
     const cfgThinking = $('cfgThinking')
+    const cfgReasoningEffort = $('cfgReasoningEffort')
     const cfgPlanFirst = $('cfgPlanFirst')
     const chkAutoOpen = $('chkAutoOpen')
     const cfgConfirmDestructive = $('cfgConfirmDestructive')
@@ -65,6 +66,7 @@ export function createSettingsModal(ctx) {
         cfgLimit.value = config.contextLimit
         cfgMaxRounds.value = config.maxRounds
         cfgThinking.checked = config.llm.thinking !== false
+        if (cfgReasoningEffort) cfgReasoningEffort.value = config.llm.reasoningEffort || 'auto'
         cfgPlanFirst.checked = config.llm.planFirst !== false
         chkAutoOpen.checked = config.autoOpenPane !== false
         if (cfgConfirmDestructive) cfgConfirmDestructive.checked = !!config.confirmDestructive
@@ -84,6 +86,7 @@ export function createSettingsModal(ctx) {
                 apiKey: cfgApiKey.value.trim(),
                 model: cfgModel.value.trim() || DEFAULTS.llm.model,
                 thinking: cfgThinking.checked,
+                reasoningEffort: cfgReasoningEffort ? (cfgReasoningEffort.value || 'auto') : 'auto',
                 planFirst: cfgPlanFirst.checked
             },
             api: {
@@ -115,7 +118,7 @@ export function createSettingsModal(ctx) {
     }
 
     async function testConnection() {
-        const { llm } = readForm()
+        const { llm, api } = readForm()
         if (!llm.apiKey) {
             showTestResult(false, '请先填写 API Key')
             return
@@ -128,7 +131,12 @@ export function createSettingsModal(ctx) {
             const base = serviceBase()
             const url = base ? `${base}/llm/chat` : `${String(llm.baseUrl).replace(/\/+$/, '')}/chat/completions`
             const headers = { 'Content-Type': 'application/json' }
-            if (!base) headers.Authorization = `Bearer ${llm.apiKey}`
+            if (base) {
+                const tok = String(api?.token || '').trim()
+                if (tok) headers['X-Agent-Token'] = tok
+            } else {
+                headers.Authorization = `Bearer ${llm.apiKey}`
+            }
 
             const body = base
                 ? { ...llm, messages: [{ role: 'user', content: 'hi' }], maxTokens: 16, stream: false }
@@ -226,7 +234,7 @@ export function createSettingsModal(ctx) {
 
         fillPresets()
         cfgPreset.addEventListener('change', onPresetChange)
-        for (const el of [cfgBaseUrl, cfgApiKey, cfgModel, cfgBridgeUrl, cfgBridgeToken, cfgLimit, cfgMaxRounds, cfgThinking, cfgPlanFirst, chkAutoOpen, cfgConfirmDestructive]) {
+        for (const el of [cfgBaseUrl, cfgApiKey, cfgModel, cfgBridgeUrl, cfgBridgeToken, cfgLimit, cfgMaxRounds, cfgThinking, cfgReasoningEffort, cfgPlanFirst, chkAutoOpen, cfgConfirmDestructive]) {
             if (el) el.addEventListener('change', autoSave)
         }
     }

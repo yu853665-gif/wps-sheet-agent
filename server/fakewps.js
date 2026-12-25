@@ -62,11 +62,35 @@ class FakeRange {
                 }
             }
         })
-        this.HorizontalAlignment = -4131
+        Object.defineProperty(this, 'HorizontalAlignment', {
+            configurable: true,
+            get: () => sheet._fmtStates.get(`align:${addr}`) ?? -4131,
+            set: (v) => { sheet._fmtStates.set(`align:${addr}`, v) }
+        })
         this.VerticalAlignment = -4108
-        this.WrapText = false
-        this.ColumnWidth = 8.43
-        this.RowHeight = 15
+        Object.defineProperty(this, 'WrapText', {
+            configurable: true,
+            get: () => sheet._fmtStates.get(`wrap:${addr}`) ?? false,
+            set: (v) => { sheet._fmtStates.set(`wrap:${addr}`, !!v) }
+        })
+        Object.defineProperty(this, 'ColumnWidth', {
+            configurable: true,
+            get: () => sheet._colWidths.get(this.col1) ?? 8.43,
+            set: (v) => {
+                for (let c = this.col1; c <= Math.min(this.col2, this.col1 + 100); c++) {
+                    sheet._colWidths.set(c, Number(v))
+                }
+            }
+        })
+        Object.defineProperty(this, 'RowHeight', {
+            configurable: true,
+            get: () => sheet._rowHeights.get(this.row1) ?? 15,
+            set: (v) => {
+                for (let r = this.row1; r <= Math.min(this.row2, this.row1 + 500); r++) {
+                    sheet._rowHeights.set(r, Number(v))
+                }
+            }
+        })
         this._cleared = 0
         // 边框 / 条件格式 都是**区域级格式**，必须存在工作表上：
         // 真实 WPS 里对同一个地址再取一次 Range，设置依然在；假对象若存在 Range
@@ -165,6 +189,8 @@ class FakeRange {
         this.sheet._bulkCells = (this.sheet._bulkCells || 0) + (this.row2 - this.row1 + 1) * (this.col2 - this.col1 + 1)
         return this._readAll('Formula')
     }
+    set Formula2(v) { this._usedFormula2 = true; this._writeAll(v, 'Formula') }
+    get Formula2() { return this._readAll('Formula') }
 
     set Value2(v) { this._writeAll(v, 'Value2') }
 
@@ -261,10 +287,16 @@ class FakeRange {
 
     get Row() { return this.row1 }
     get Column() { return this.col1 }
+    get Left() { return (this.col1 - 1) * 64 }
+    get Top() { return (this.row1 - 1) * 20 }
+    get Width() { return (this.col2 - this.col1 + 1) * 64 }
+    get Height() { return (this.row2 - this.row1 + 1) * 20 }
     /** 行数 / 列数（真实 WPS 用 Rows.Count / Columns.Count，**没有 RowEnd**）。 */
     get Rows() { return { Count: this.row2 - this.row1 + 1 } }
     get Columns() { return { Count: this.col2 - this.col1 + 1 } }
     get Count() { return (this.row2 - this.row1 + 1) * (this.col2 - this.col1 + 1) }
+
+    CopyPicture(_appearance, _format) { return true }
 
     ClearContents() {
         this._cleared++
@@ -352,7 +384,15 @@ class FakeRange {
         return new FakeRange(this.sheet, `${colToName(hits[0].c)}${hits[0].r}`, hits, 0)
     }
 
-    /** Find 的下一个匹配（对应 Range.Next）；没有更多时返回 null。 */
+    /** 对应 Excel/WPS COM Range.FindNext(After)：返回下一个匹配，到头后回绕到首项（与真机一致）。 */
+    FindNext(after) {
+        if (!after || !Array.isArray(after._hits) || !after._hits.length) return null
+        const nextIdx = ((after._hitIdx || 0) + 1) % after._hits.length
+        const h = after._hits[nextIdx]
+        return new FakeRange(this.sheet, `${colToName(h.c)}${h.r}`, after._hits, nextIdx)
+    }
+
+    /** 兼容旧调用的 Next；没有更多时返回 null。 */
     get Next() {
         if (!Array.isArray(this._hits)) return null
         const i = (this._hitIdx || 0) + 1
@@ -655,11 +695,49 @@ function evalFormula(formula, sheet, depth = 0) {
     if (depth > 24) return { error: '#VALUE!' }
     const src = String(formula).replace(/^=/, '').trim()
     if (!src) return {}
+    // 纯字符串字面量直接返回（防止 ">=85" / "<>空" 里的比较符被外层比较分支误切）
+    if (/^"(?:[^"]|"")*"$/.test(src)) return { value: src.slice(1, -1).replace(/""/g, '"') }
 
-    /** 取引用值：支持 A1、$A$1、Sheet!A1。 */
+    /** 按 [簿名]表! 或 表! 查目标工作表（支持多工作簿引用）。 */
+    const findSheetByRef = (bookName, sheetNameRef) => {
+        if (bookName && sheet._allBooks && Array.isArray(sheet._allBooks)) {
+            const want = String(bookName).toLowerCase()
+            const entry = sheet._allBooks.find((b) => {
+                const n = String((b.wb ? b.wb.Name : b.Name) || '').toLowerCase()
+                return n === want || n.replace(/\.[^.]+$/, '') === want.replace(/\.[^.]+$/, '')
+            })
+            if (!entry) return null
+            if (entry.all) return entry.all.find((x) => x.Name === sheetNameRef) || null
+            return entry.Sheets ? (entry.Sheets.Item(sheetNameRef) || null) : null
+        }
+        if (!sheetNameRef || sheetNameRef === sheet.Name) return sheet
+        return sheet._registry ? (sheet._registry.find((x) => x.Name === sheetNameRef) || null) : null
+    }
+
+    /** 取引用值：支持 A1、$A$1、Sheet!A1、'Sheet 1 (v2)'!A1、[Book.xlsx]Sheet!A1、'[Book.xlsx]Sheet (v2)'!A1。 */
     const refValue = (token) => {
-        const m = /^(?:'([^']+)'|([A-Za-z0-9_\u4e00-\u9fa5]+))?!\$?([A-Z]+)\$?(\d+)$/.exec(token)
-            || /^\$?([A-Z]+)\$?(\d+)$/.exec(token)
+        const clean = String(token || '').trim()
+        const mb = /^(?:'?\[([^\]]+)\]((?:''|[^'!])+)'?|\[([^\]]+)\]([A-Za-z0-9_\u4e00-\u9fa5]+))!\$?([A-Z]+)\$?(\d+)$/.exec(clean)
+        if (mb) {
+            const bk = mb[1] || mb[3]
+            const sn = (mb[2] || mb[4] || '').replace(/''/g, "'")
+            const targetSheet = findSheetByRef(bk, sn)
+            if (!targetSheet) return { error: '#REF!' }
+            const cell = targetSheet._cell(Number(mb[6]), colToNum(mb[5]))
+            const rec = targetSheet.cells.get(cell._key())
+            if (!rec) return { value: 0, isBlank: true }
+            if (rec.formula && String(rec.formula).startsWith('=')) {
+                const inner = evalFormula(rec.formula, targetSheet, depth + 1)
+                if (inner.error) return { error: inner.error }
+                return { value: inner.value ?? 0, ...(inner.value === '' || inner.isBlank ? { isBlank: true } : {}) }
+            }
+            if (rec.value === null || rec.value === undefined || rec.value === '') {
+                return { value: rec.value === '' ? '' : 0, isBlank: true }
+            }
+            return { value: rec.value }
+        }
+        const m = /^(?:'((?:''|[^'])+)'|([A-Za-z0-9_\u4e00-\u9fa5]+))?!\$?([A-Z]+)\$?(\d+)$/.exec(clean)
+            || /^\$?([A-Z]+)\$?(\d+)$/.exec(clean)
         if (!m) return { missing: true }
         let targetSheet = sheet
         let colName
@@ -668,10 +746,10 @@ function evalFormula(formula, sheet, depth = 0) {
             const [, quoted, plain, c, r] = m
             colName = c
             rowNum = Number(r)
-            const sn = quoted || plain
+            const sn = quoted ? quoted.replace(/''/g, "'") : plain
             if (sn && sn !== sheet.Name) {
-                targetSheet = sheet._registry ? sheet._registry.find((x) => x.Name === sn) : null
-                if (!targetSheet) return { missing: true }
+                targetSheet = findSheetByRef('', sn)
+                if (!targetSheet) return { error: '#REF!' }
             }
         } else {
             colName = m[1]
@@ -679,41 +757,41 @@ function evalFormula(formula, sheet, depth = 0) {
         }
         const cell = targetSheet._cell(rowNum, colToNum(colName))
         const rec = targetSheet.cells.get(cell._key())
-        if (!rec) return { value: 0 }
+        if (!rec) return { value: 0, isBlank: true }
         if (rec.formula && String(rec.formula).startsWith('=')) {
             const inner = evalFormula(rec.formula, targetSheet, depth + 1)
             if (inner.error) return { error: inner.error }
-            return { value: inner.value ?? 0 }
+            return { value: inner.value ?? 0, ...(inner.value === '' || inner.isBlank ? { isBlank: true } : {}) }
         }
-        if (rec.value === null || rec.value === undefined) return { value: 0 }
+        if (rec.value === null || rec.value === undefined || rec.value === '') {
+            return { value: rec.value === '' ? '' : 0, isBlank: true }
+        }
         return { value: rec.value }
     }
 
-    // 函数式：SUM/AVERAGE/COUNT/MIN/MAX(区域或逗号列表)
-    const fn = /^(SUM|AVERAGE|COUNT|MIN|MAX)\((.*)\)$/i.exec(src)
+    // 函数式：SUM/AVERAGE/COUNT/MIN/MAX/MEDIAN(区域或逗号列表)
+    const fn = /^(SUM|AVERAGE|COUNT|MIN|MAX|MEDIAN)\((.*)\)$/i.exec(src)
     if (fn) {
         const name = fn[1].toUpperCase()
         const args = splitArgs(fn[2]).filter(Boolean)
         const nums = []
         for (const a of args) {
             /*
-             * 区域参数：支持 A1:B2 与 表名!A1:B2（含 '带空格 的表'!）。
-             * 广播写入的块内公式就是 =SUM({sheet}!D3:D6) → =SUM(行管!D3:D6)，
-             * 不支持跨表区域会让这类任务在假对象上全算成 #DIV/0!，
-             * 测试就永远对不上真机。
+             * 区域参数：支持 A1:B2、表名!A1:B2、'带空格 (v2)'!A1:B2 与 '[Book.xlsx]表 名'!A1:B2。
              */
-            const range = /^(?:(?:'([^']+)'|([A-Za-z0-9_\u4e00-\u9fa5]+))!)?\$?([A-Z]+)\$?(\d+):\$?([A-Z]+)\$?(\d+)$/.exec(a)
+            const range = /^(?:(?:'(?:\[([^\]]+)\])?((?:''|[^'!])+)'|(?:\[([^\]]+)\])?([A-Za-z0-9_\u4e00-\u9fa5]+))!)?\$?([A-Z]+)\$?(\d+):\$?([A-Z]+)\$?(\d+)$/.exec(a)
             if (range) {
-                const wantSheet = range[1] || range[2]
+                const wantBook = range[1] || range[3] || ''
+                const wantSheet = (range[2] || range[4] || '').replace(/''/g, "'")
                 let targetSheet = sheet
-                if (wantSheet && wantSheet !== sheet.Name) {
-                    targetSheet = sheet._registry ? sheet._registry.find((x) => x.Name === wantSheet) : null
+                if (wantBook || (wantSheet && wantSheet !== sheet.Name)) {
+                    targetSheet = findSheetByRef(wantBook, wantSheet || sheet.Name)
                     if (!targetSheet) return { error: '#REF!' }
                 }
-                const c1 = colToNum(range[3])
-                const r1 = Number(range[4])
-                const c2 = colToNum(range[5])
-                const r2 = Number(range[6])
+                const c1 = colToNum(range[5])
+                const r1 = Number(range[6])
+                const c2 = colToNum(range[7])
+                const r2 = Number(range[8])
                 for (let r = Math.min(r1, r2); r <= Math.max(r1, r2); r++) {
                     for (let c = Math.min(c1, c2); c <= Math.max(c1, c2); c++) {
                         const cell = targetSheet._cell(r, c)
@@ -733,14 +811,20 @@ function evalFormula(formula, sheet, depth = 0) {
             }
             const ref = refValue(a)
             if (ref.error) return { error: ref.error }
+            if (ref.isBlank) continue
             const n = Number(ref.value)
             if (Number.isFinite(n)) nums.push(n)
         }
         if (name === 'COUNT') return { value: nums.length }
-        if (!nums.length) return { error: '#DIV/0!' }
+        if (!nums.length) return { error: name === 'SUM' ? null : '#DIV/0!', value: name === 'SUM' ? 0 : undefined }
         if (name === 'SUM') return { value: nums.reduce((a, b) => a + b, 0) }
         if (name === 'AVERAGE') return { value: nums.reduce((a, b) => a + b, 0) / nums.length }
         if (name === 'MIN') return { value: Math.min(...nums) }
+        if (name === 'MEDIAN') {
+            const sorted = [...nums].sort((a, b) => a - b)
+            const mid = Math.floor(sorted.length / 2)
+            return { value: sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2 }
+        }
         return { value: Math.max(...nums) }
     }
 
@@ -771,29 +855,54 @@ function evalFormula(formula, sheet, depth = 0) {
 
     /*
      * 区域引用 -> { sheet, c1, r1, c2, r2 }。
-     * VLOOKUP/INDEX/MATCH 都要按矩形扫描，和上面单格 refValue 是两套坐标。
+     * 支持 'Sheet (v2)'!A1:B2、[Book.xlsx]Sheet!A1:B2、'[Book.xlsx]Sheet (v2)'!A1:B2 与整列引用 $A:$B / 表!$C:$C。
      */
     const parseBox = (token) => {
         const t = String(token == null ? '' : token).trim().replace(/\$/g, '')
-        const m = /^(?:'([^']+)'|([A-Za-z0-9_\u4e00-\u9fa5]+))?!([A-Z]+)(\d+):([A-Z]+)(\d+)$/i.exec(t)
+        const m = /^(?:'(?:\[([^\]]+)\])?((?:''|[^'!])+)'|(?:\[([^\]]+)\])?([A-Za-z0-9_\u4e00-\u9fa5]+))!([A-Z]+)(\d+):([A-Z]+)(\d+)$/i.exec(t)
             || /^([A-Z]+)(\d+):([A-Z]+)(\d+)$/i.exec(t)
-        if (!m) return null
-        let targetSheet = sheet
-        let c1, r1, c2, r2
-        if (m.length === 7) {
-            const [, quoted, plain, ca, ra, cb, rb] = m
-            const sn = quoted || plain
-            if (sn && sn !== sheet.Name) {
-                targetSheet = sheet._registry ? sheet._registry.find((x) => x.Name === sn) : null
+        if (m) {
+            let targetSheet = sheet
+            let c1, r1, c2, r2
+            if (m.length === 9) {
+                const wantBook = m[1] || m[3] || ''
+                const wantSheet = (m[2] || m[4] || '').replace(/''/g, "'")
+                if (wantBook || (wantSheet && wantSheet !== sheet.Name)) {
+                    targetSheet = findSheetByRef(wantBook, wantSheet || sheet.Name)
+                    if (!targetSheet) return null
+                }
+                c1 = colToNum(m[5].toUpperCase()); r1 = Number(m[6])
+                c2 = colToNum(m[7].toUpperCase()); r2 = Number(m[8])
+            } else {
+                c1 = colToNum(m[1].toUpperCase()); r1 = Number(m[2])
+                c2 = colToNum(m[3].toUpperCase()); r2 = Number(m[4])
+            }
+            return { sheet: targetSheet, c1, r1, c2, r2 }
+        }
+        // 整列引用：C:C / $A:$B / 表名!A:B / '带空格 表'!$C:$D（按已用区域末行封顶）
+        const mc = /^(?:(?:'(?:\[([^\]]+)\])?((?:''|[^'!])+)'|(?:\[([^\]]+)\])?([A-Za-z0-9_\u4e00-\u9fa5]+))!)?([A-Z]+):([A-Z]+)$/i.exec(t)
+        if (mc) {
+            const wantBook = mc[1] || mc[3] || ''
+            const wantSheet = (mc[2] || mc[4] || '').replace(/''/g, "'")
+            let targetSheet = sheet
+            if (wantBook || (wantSheet && wantSheet !== sheet.Name)) {
+                targetSheet = findSheetByRef(wantBook, wantSheet || sheet.Name)
                 if (!targetSheet) return null
             }
-            c1 = colToNum(ca.toUpperCase()); r1 = Number(ra)
-            c2 = colToNum(cb.toUpperCase()); r2 = Number(rb)
-        } else {
-            c1 = colToNum(m[1].toUpperCase()); r1 = Number(m[2])
-            c2 = colToNum(m[3].toUpperCase()); r2 = Number(m[4])
+            let maxRow = 1
+            for (const k of targetSheet.cells.keys()) {
+                const rn = Number(k.split(',')[0])
+                if (rn > maxRow) maxRow = rn
+            }
+            return {
+                sheet: targetSheet,
+                c1: colToNum(mc[5].toUpperCase()),
+                r1: 1,
+                c2: colToNum(mc[6].toUpperCase()),
+                r2: Math.min(maxRow, 50000)
+            }
         }
-        return { sheet: targetSheet, c1, r1, c2, r2 }
+        return null
     }
 
     /** 取一格的有效值（公式先求值），供批量扫描用 */
@@ -926,32 +1035,339 @@ function evalFormula(formula, sheet, depth = 0) {
         return { value: out === null ? 0 : out }
     }
 
-    /*
-     * 不认识的函数一律 #NAME?。
-     *
-     * 以前这类表达式会掉进算术分支，算出 false 或空对象 —— 模型看到的是
-     * 「值不对」，于是不停换写法。真实 WPS 给的是 #NAME?，它会立刻明白
-     * 「这个环境不认识该函数」，并换一条不依赖它的路。
-     * 静默错的答案比明确的报错危险得多。
-     */
-    if (/^[A-Z][A-Z0-9.]*\([\s\S]*\)$/i.test(src)) return { error: '#NAME?' }
+    /* 通用条件匹配器（供 COUNTIF / SUMIF / AVERAGEIF 使用）。 */
+    const matchCriteria = (val, critVal) => {
+        if (critVal === null || critVal === undefined) return val === null || val === undefined || val === ''
+        const s = String(critVal).trim()
+        const mOp = /^(>=|<=|<>|!=|>|<|=)(.*)$/.exec(s)
+        if (mOp) {
+            const op = mOp[1]
+            const rhsRaw = mOp[2].trim()
+            const rhsNum = Number(rhsRaw)
+            const lhsNum = Number(val)
+            const bothNum = rhsRaw !== '' && Number.isFinite(rhsNum) && val !== null && val !== '' && Number.isFinite(lhsNum)
+            if (bothNum) {
+                if (op === '>=') return lhsNum >= rhsNum
+                if (op === '<=') return lhsNum <= rhsNum
+                if (op === '>') return lhsNum > rhsNum
+                if (op === '<') return lhsNum < rhsNum
+                if (op === '<>' || op === '!=') return lhsNum !== rhsNum
+                return lhsNum === rhsNum
+            }
+            const ls = String(val ?? '').trim()
+            if (op === '<>' || op === '!=') return ls !== rhsRaw
+            return ls === rhsRaw
+        }
+        if (typeof critVal === 'number' && typeof val === 'number') return val === critVal
+        if (s.includes('*') || s.includes('?')) {
+            const rx = new RegExp('^' + s.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.') + '$', 'i')
+            return rx.test(String(val ?? ''))
+        }
+        return String(val ?? '').trim() === s
+    }
 
-    // 比较式：左边 > 右边
-    const cmp = /^(.+?)(>=|<=|<>|>|<|=)(.+)$/.exec(src)
-    if (cmp && !/[<>]=?[^=]/.test(cmp[1])) {
+    const isSingleCall = (s) => {
+        const openIdx = s.indexOf('(')
+        if (openIdx < 0 || !s.endsWith(')')) return false
+        let d = 0
+        let inQ = false
+        for (let i = openIdx; i < s.length; i++) {
+            const ch = s[i]
+            if (ch === '"') {
+                if (inQ && s[i + 1] === '"') { i++; continue }
+                inQ = !inQ
+                continue
+            }
+            if (inQ) continue
+            if (ch === '(') d++
+            else if (ch === ')') {
+                d--
+                if (d === 0) return i === s.length - 1
+            }
+        }
+        return false
+    }
+
+    /* ROUND / ROUNDUP / ROUNDDOWN / ABS / INT */
+    const mathFn = /^(ROUND|ROUNDUP|ROUNDDOWN|ABS|INT)\(([\s\S]*)\)$/i.exec(src)
+    if (mathFn && isSingleCall(src)) {
+        const name = mathFn[1].toUpperCase()
+        const parts = splitArgs(mathFn[2])
+        if (!parts.length) return { error: '#VALUE!' }
+        const v0 = evalFormula('=' + parts[0], sheet, depth + 1)
+        if (v0.error) return { error: v0.error }
+        const num = Number(v0.value)
+        if (!Number.isFinite(num)) return { error: '#VALUE!' }
+        if (name === 'ABS') return { value: Math.abs(num) }
+        if (name === 'INT') return { value: Math.floor(num) }
+        const dRes = parts.length > 1 ? evalFormula('=' + parts[1], sheet, depth + 1) : { value: 0 }
+        if (dRes.error) return { error: dRes.error }
+        const digits = Math.trunc(Number(dRes.value) || 0)
+        const factor = Math.pow(10, digits)
+        if (name === 'ROUND') return { value: Math.round(num * factor) / factor }
+        if (name === 'ROUNDUP') return { value: (num >= 0 ? Math.ceil(num * factor) : Math.floor(num * factor)) / factor }
+        return { value: Math.trunc(num * factor) / factor }
+    }
+
+    /* COUNTA */
+    const caFn = /^COUNTA\(([\s\S]*)\)$/i.exec(src)
+    if (caFn) {
+        const parts = splitArgs(caFn[1]).filter(Boolean)
+        let cnt = 0
+        for (const a of parts) {
+            const box = parseBox(a)
+            if (box) {
+                for (let r = Math.min(box.r1, box.r2); r <= Math.max(box.r1, box.r2); r++) {
+                    for (let c = Math.min(box.c1, box.c2); c <= Math.max(box.c1, box.c2); c++) {
+                        const v = cellVal(box.sheet, r, c)
+                        if (v !== null && v !== undefined && String(v) !== '') cnt++
+                    }
+                }
+            } else {
+                const v = evalFormula('=' + a, sheet, depth + 1)
+                if (!v.error && v.value !== null && v.value !== undefined && String(v.value) !== '') cnt++
+            }
+        }
+        return { value: cnt }
+    }
+
+    /* IFNA */
+    const ifna = /^IFNA\(([\s\S]*)\)$/i.exec(src)
+    if (ifna) {
+        const parts = splitArgs(ifna[1])
+        if (parts.length < 2) return { error: '#VALUE!' }
+        const v = evalFormula('=' + parts[0], sheet, depth + 1)
+        if (v.error !== '#N/A') return v
+        return evalFormula('=' + parts[1], sheet, depth + 1)
+    }
+
+    /* AND / OR */
+    const boolFn = /^(AND|OR)\(([\s\S]*)\)$/i.exec(src)
+    if (boolFn && isSingleCall(src)) {
+        const name = boolFn[1].toUpperCase()
+        const parts = splitArgs(boolFn[2]).filter(Boolean)
+        if (!parts.length) return { error: '#VALUE!' }
+        for (const p of parts) {
+            const r = evalFormula('=' + p, sheet, depth + 1)
+            if (r.error) return { error: r.error }
+            const truthy = r.value === true || (typeof r.value === 'number' && r.value !== 0)
+            if (name === 'AND' && !truthy) return { value: false }
+            if (name === 'OR' && truthy) return { value: true }
+        }
+        return { value: name === 'AND' }
+    }
+
+    /* SUMIFS / COUNTIFS / AVERAGEIFS / MAXIFS / MINIFS */
+    const condAggS = /^(SUMIFS|COUNTIFS|AVERAGEIFS|MAXIFS|MINIFS)\(([\s\S]*)\)$/i.exec(src)
+    if (condAggS && isSingleCall(src)) {
+        const name = condAggS[1].toUpperCase()
+        const parts = splitArgs(condAggS[2])
+        const hasValBox = name !== 'COUNTIFS'
+        const valBox = hasValBox ? parseBox(parts[0]) : null
+        if (hasValBox && !valBox) return { error: '#VALUE!' }
+        const startIdx = hasValBox ? 1 : 0
+        if ((parts.length - startIdx) < 2 || (parts.length - startIdx) % 2 !== 0) return { error: '#VALUE!' }
+        const pairs = []
+        for (let i = startIdx; i < parts.length; i += 2) {
+            const cb = parseBox(parts[i])
+            if (!cb) return { error: '#VALUE!' }
+            const cr = evalFormula('=' + parts[i + 1], sheet, depth + 1)
+            if (cr.error) return { error: cr.error }
+            pairs.push({ box: cb, crit: cr.value })
+        }
+        const refBox = valBox || pairs[0].box
+        const rows = Math.abs(refBox.r2 - refBox.r1) + 1
+        const cols = Math.abs(refBox.c2 - refBox.c1) + 1
+        const vr1 = Math.min(refBox.r1, refBox.r2)
+        const vc1 = Math.min(refBox.c1, refBox.c2)
+        let hits = 0
+        let sum = 0
+        let numHits = 0
+        let maxVal = -Infinity
+        let minVal = Infinity
+        for (let r = 0; r < rows; r++) {
+            for (let c = 0; c < cols; c++) {
+                let ok = true
+                for (const p of pairs) {
+                    const pr1 = Math.min(p.box.r1, p.box.r2)
+                    const pc1 = Math.min(p.box.c1, p.box.c2)
+                    if (!matchCriteria(cellVal(p.box.sheet, pr1 + r, pc1 + c), p.crit)) { ok = false; break }
+                }
+                if (!ok) continue
+                hits++
+                if (hasValBox) {
+                    const vv = cellVal(valBox.sheet, vr1 + r, vc1 + c)
+                    const n = Number(vv)
+                    if (vv !== null && vv !== '' && Number.isFinite(n)) {
+                        sum += n
+                        numHits++
+                        if (n > maxVal) maxVal = n
+                        if (n < minVal) minVal = n
+                    }
+                }
+            }
+        }
+        if (name === 'COUNTIFS') return { value: hits }
+        if (name === 'SUMIFS') return { value: sum }
+        if (name === 'MAXIFS') return { value: numHits > 0 ? maxVal : 0 }
+        if (name === 'MINIFS') return { value: numHits > 0 ? minVal : 0 }
+        return numHits > 0 ? { value: sum / numHits } : { error: '#DIV/0!' }
+    }
+
+    /* SUMPRODUCT(range1, [range2], ...)：加权平均/点积高频公式 */
+    const spFn = /^SUMPRODUCT\(([\s\S]*)\)$/i.exec(src)
+    if (spFn && isSingleCall(src)) {
+        const parts = splitArgs(spFn[1]).filter(Boolean)
+        if (!parts.length) return { error: '#VALUE!' }
+        const boxes = parts.map((p) => parseBox(p))
+        if (boxes.some((b) => !b)) return { error: '#VALUE!' }
+        const rows = Math.abs(boxes[0].r2 - boxes[0].r1) + 1
+        const cols = Math.abs(boxes[0].c2 - boxes[0].c1) + 1
+        for (const b of boxes) {
+            if ((Math.abs(b.r2 - b.r1) + 1) !== rows || (Math.abs(b.c2 - b.c1) + 1) !== cols) {
+                return { error: '#VALUE!' }
+            }
+        }
+        let total = 0
+        for (let r = 0; r < rows; r++) {
+            for (let c = 0; c < cols; c++) {
+                let prod = 1
+                for (const b of boxes) {
+                    const br = Math.min(b.r1, b.r2) + r
+                    const bc = Math.min(b.c1, b.c2) + c
+                    const raw = cellVal(b.sheet, br, bc)
+                    if (typeof raw === 'string' && raw.startsWith('#')) return { error: raw }
+                    const n = (raw === null || raw === '') ? 0 : Number(raw)
+                    prod *= Number.isFinite(n) ? n : 0
+                }
+                total += prod
+            }
+        }
+        return { value: total }
+    }
+
+    /* COUNTIF / SUMIF / AVERAGEIF */
+    const condAgg = /^(COUNTIF|SUMIF|AVERAGEIF)\(([\s\S]*)\)$/i.exec(src)
+    if (condAgg && isSingleCall(src)) {
+        const name = condAgg[1].toUpperCase()
+        const parts = splitArgs(condAgg[2])
+        if (parts.length < 2) return { error: '#VALUE!' }
+        const critBox = parseBox(parts[0])
+        if (!critBox) return { error: '#VALUE!' }
+        const critRes = evalFormula('=' + parts[1], sheet, depth + 1)
+        if (critRes.error) return { error: critRes.error }
+        const valBox = parts.length >= 3 ? parseBox(parts[2]) : critBox
+        if (!valBox) return { error: '#VALUE!' }
+        const rows = Math.abs(critBox.r2 - critBox.r1) + 1
+        const cols = Math.abs(critBox.c2 - critBox.c1) + 1
+        const cr1 = Math.min(critBox.r1, critBox.r2)
+        const cc1 = Math.min(critBox.c1, critBox.c2)
+        const vr1 = Math.min(valBox.r1, valBox.r2)
+        const vc1 = Math.min(valBox.c1, valBox.c2)
+        let hitCount = 0
+        let sum = 0
+        let numHits = 0
+        for (let i = 0; i < rows; i++) {
+            for (let j = 0; j < cols; j++) {
+                const cv = cellVal(critBox.sheet, cr1 + i, cc1 + j)
+                if (!matchCriteria(cv, critRes.value)) continue
+                hitCount++
+                if (name !== 'COUNTIF') {
+                    const vv = cellVal(valBox.sheet, vr1 + i, vc1 + j)
+                    const n = Number(vv)
+                    if (vv !== null && vv !== '' && Number.isFinite(n)) { sum += n; numHits++ }
+                }
+            }
+        }
+        if (name === 'COUNTIF') return { value: hitCount }
+        if (name === 'SUMIF') return { value: sum }
+        return numHits > 0 ? { value: sum / numHits } : { error: '#DIV/0!' }
+    }
+
+    /* RANK / RANK.EQ */
+    const rkFn = /^RANK(?:\.EQ)?\(([\s\S]*)\)$/i.exec(src)
+    if (rkFn) {
+        const parts = splitArgs(rkFn[1])
+        if (parts.length < 2) return { error: '#VALUE!' }
+        const vRes = evalFormula('=' + parts[0], sheet, depth + 1)
+        if (vRes.error) return { error: vRes.error }
+        const targetNum = Number(vRes.value)
+        if (!Number.isFinite(targetNum)) return { error: '#VALUE!' }
+        const box = parseBox(parts[1])
+        if (!box) return { error: '#VALUE!' }
+        const orderRes = parts.length > 2 ? evalFormula('=' + parts[2], sheet, depth + 1) : { value: 0 }
+        const asc = Number(orderRes.value) !== 0
+        let rank = 1
+        for (let r = Math.min(box.r1, box.r2); r <= Math.max(box.r1, box.r2); r++) {
+            for (let c = Math.min(box.c1, box.c2); c <= Math.max(box.c1, box.c2); c++) {
+                const vv = cellVal(box.sheet, r, c)
+                const n = Number(vv)
+                if (vv !== null && vv !== '' && Number.isFinite(n)) {
+                    if (asc ? n < targetNum : n > targetNum) rank++
+                }
+            }
+        }
+        return { value: rank }
+    }
+
+    /*
+     * 不认识的函数一律 #NAME?（仅当整条表达式就是一个独立函数调用，而非多个函数相加减如 COUNTIF(...)+COUNTIF(...)）。
+     */
+    const isSingleWrappedCall = (s) => /^[A-Z][A-Z0-9.]*\(/i.test(s) && isSingleCall(s)
+    // 现代 WPS 365 动态数组函数（FILTER / VSTACK / LET）轻量识别：
+    // 默认按 WPS 365 支持；传 dynamicArrays:false 可模拟老版 WPS 返回 #NAME?。
+    if (/^(?:FILTER|VSTACK|LET)\s*\(/i.test(src) && isSingleWrappedCall(src)) {
+        if (sheet?._dynamicArrays === false) {
+            return { error: '#NAME?' }
+        }
+        return { value: '(动态数组溢出)' }
+    }
+
+    if (isSingleWrappedCall(src)) return { error: '#NAME?' }
+
+    // 比较式：只在括号深度 0 且不在双引号内切分比较符（防止 COUNTIF(...,">=85")/COUNTA(...) 被误切）
+    const findTopLevelCmp = (s) => {
+        let d = 0
+        let inQ = false
+        for (let i = 0; i < s.length; i++) {
+            const ch = s[i]
+            if (ch === '"') {
+                if (inQ && s[i + 1] === '"') { i++; continue }
+                inQ = !inQ
+                continue
+            }
+            if (inQ) continue
+            if (ch === '(') { d++; continue }
+            if (ch === ')') { d = Math.max(0, d - 1); continue }
+            if (d !== 0) continue
+            const two = s.slice(i, i + 2)
+            if (two === '>=' || two === '<=' || two === '<>') {
+                if (i > 0 && i + 2 < s.length) return [s.slice(0, i), two, s.slice(i + 2)]
+            }
+            if (ch === '>' || ch === '<' || ch === '=') {
+                if (i > 0 && i + 1 < s.length) return [s.slice(0, i), ch, s.slice(i + 1)]
+            }
+        }
+        return null
+    }
+    const cmpParts = findTopLevelCmp(src)
+    if (cmpParts) {
+        const cmp = ['', cmpParts[0], cmpParts[1], cmpParts[2]]
         const left = evalArith(cmp[1].trim())
         const right = evalArith(cmp[3].trim())
         if (left.error) return { error: left.error }
         if (right.error) return { error: right.error }
         const a = left.value
         const b = right.value
+        const blankEq = (x, y) => (x.isBlank && (y.value === '' || y.value === 0 || y.isBlank)) ||
+            (y.isBlank && (x.value === '' || x.value === 0 || x.isBlank))
         switch (cmp[2]) {
             case '>': return { value: a > b }
             case '<': return { value: a < b }
             case '>=': return { value: a >= b }
             case '<=': return { value: a <= b }
-            case '<>': return { value: a !== b }
-            default: return { value: a === b }
+            case '<>': return { value: blankEq(left, right) ? false : a !== b }
+            default: return { value: blankEq(left, right) ? true : a === b }
         }
     }
 
@@ -971,21 +1387,70 @@ function evalFormula(formula, sheet, depth = 0) {
                 if (!t) continue
                 const part = evalArith(t)
                 if (part.error) return { error: part.error }
-                out += part.value === null || part.value === undefined ? '' : String(part.value)
+                out += part.isBlank || part.value === null || part.value === undefined ? '' : String(part.value)
             }
             return { value: out }
         }
-        // 单个引用
-        if (/^\$?[A-Z]+\$?\d+$/.test(expr) || /!/.test(expr)) return refValue(expr.replace(/\$/g, ''))
+        // 单个引用（支持 [簿名]表!A1、'[簿名]表 (v2)'!A1、'表 名'!A1、表!A1、A1）
+        if (/^(?:(?:'(?:\[[^\]]+\])?(?:''|[^'!])+'|\[[^\]]+\][A-Za-z0-9_\u4e00-\u9fa5]+|[A-Za-z0-9_\u4e00-\u9fa5]+)!)?\$?[A-Z]+\$?\d+$/.test(expr)) {
+            return refValue(expr.replace(/\$/g, ''))
+        }
         // 纯数字/字符串字面量
         if (/^-?\d+(\.\d+)?$/.test(expr)) return { value: Number(expr) }
         if (/^".*"$/.test(expr)) return { value: expr.slice(1, -1) }
         if (expr === 'TRUE') return { value: true }
         if (expr === 'FALSE') return { value: false }
 
-        // 四则：把引用替换成数字后再算
+        // 带引号的字符串字面量若在 ifm 分支里传进来可能被外层 evalFormula 直接剥掉等号，不会走到 evalArith；
+        // 但若比较式含引号串如 =IF(A1="","",A1)，上面已处理。这里确保裸 "" 不掉进算术正则。
+        // 先把复合表达式里的内嵌函数调用（如 COUNTIF(...)+COUNTIF(...) 或 SUMIF(...)/COUNTIF(...)）逐个求值替换
         let py = expr
-        const tokens = expr.match(/\$?[A-Z]+\$?\d+/g) || []
+        if (/[A-Z][A-Z0-9.]*\(/i.test(py)) {
+            let guard = 0
+            while (guard++ < 32) {
+                const m = /[A-Z][A-Z0-9.]*\(/i.exec(py)
+                if (!m) break
+                let d = 0
+                let inQ = false
+                let end = -1
+                for (let i = m.index + m[0].length - 1; i < py.length; i++) {
+                    const ch = py[i]
+                    if (ch === '"') { inQ = !inQ; continue }
+                    if (inQ) continue
+                    if (ch === '(') d++
+                    else if (ch === ')') {
+                        d--
+                        if (d === 0) { end = i; break }
+                    }
+                }
+                if (end < 0) break
+                const callExpr = py.slice(m.index, end + 1)
+                const sub = evalFormula('=' + callExpr, sheet, depth + 1)
+                if (sub.error) return { error: sub.error }
+                const n = Number(sub.value)
+                if (!Number.isFinite(n)) return { error: '#VALUE!' }
+                py = py.slice(0, m.index) + `(${n})` + py.slice(end + 1)
+            }
+        }
+
+        // 四则：先替换跨簿引用，再替换跨表引用（含括号/连字符/空格的单引号表名），最后替换本表引用
+        const crossBookTokens = py.match(/(?:'\[[^\]]+\](?:''|[^'!])+'|\[[^\]]+\][A-Za-z0-9_\u4e00-\u9fa5]+)!\$?[A-Z]+\$?\d+/g) || []
+        for (const t of crossBookTokens) {
+            const r = refValue(t.replace(/\$/g, ''))
+            if (r.error) return { error: r.error }
+            const n = Number(r.value)
+            if (!Number.isFinite(n)) return { error: '#VALUE!' }
+            py = py.split(t).join(`(${n})`)
+        }
+        const crossTokens = py.match(/(?:'(?:''|[^'])+'|[A-Za-z0-9_\u4e00-\u9fa5]+)!\$?[A-Z]+\$?\d+/g) || []
+        for (const t of crossTokens) {
+            const r = refValue(t.replace(/\$/g, ''))
+            if (r.error) return { error: r.error }
+            const n = Number(r.value)
+            if (!Number.isFinite(n)) return { error: '#VALUE!' }
+            py = py.split(t).join(`(${n})`)
+        }
+        const tokens = py.match(/\$?[A-Z]+\$?\d+/g) || []
         for (const t of tokens) {
             const r = refValue(t.replace(/\$/g, ''))
             if (r.error) return { error: r.error }
@@ -1078,12 +1543,18 @@ function makeSheet(name, registry, state) {
         _cellCache: new Map(),
         _styleCache: {},
         _fmtStates: new Map(),
+        _colWidths: new Map(),
+        _rowHeights: new Map(),
         /** 隐藏行（筛选或手动隐藏都落在这里）。 */
         _hiddenRows: new Set(),
         /** 单元格数字格式：`@` = 文本。 */
         _numFmt: new Map(),
         /** 当前筛选：{ addr, filters:[{On,Criteria1,Operator}] } */
         _filterInfo: null,
+        /** 图表、图片与数据透视表对象列表（模拟 Shapes / ChartObjects / Pictures / PivotTables）。 */
+        _charts: [],
+        _images: [],
+        _pivots: [],
         Range(addr) { return new FakeRange(ws, addr) },
 
         /** 行集合：`ws.Rows(2)`、`ws.Rows("2:5")`。 */
@@ -1150,6 +1621,172 @@ function makeSheet(name, registry, state) {
                     : { Color: 0 }
             }
             return ws._styleCache[kind]
+        },
+
+        Shapes: {
+            get Count() { return ws._charts.length + ws._images.length },
+            Item(i) {
+                const all = [...ws._charts, ...ws._images]
+                if (typeof i === 'number') return all[i - 1]
+                return all.find((x) => x.Name === i)
+            },
+            AddChart2(_style, chartType, left, top, width, height) {
+                const idx = ws._charts.length + 1
+                const makeAxis = () => ({
+                    HasTitle: false,
+                    AxisTitle: { Text: '' },
+                    MinimumScale: undefined,
+                    MaximumScale: undefined,
+                    MajorUnit: undefined,
+                    HasMajorGridlines: true,
+                    MajorGridlines: { Border: { Color: 0 } },
+                    TickLabels: { NumberFormat: 'General', Orientation: 0, Font: { Name: '', Size: 10, Color: 0 } }
+                })
+                const makeSeries = (name = '') => ({
+                    Name: name,
+                    XValues: null,
+                    Values: null,
+                    AxisGroup: 1,
+                    ChartType: chartType ?? 51,
+                    HasDataLabels: false,
+                    Format: { Fill: { ForeColor: { RGB: 0 } }, Line: { ForeColor: { RGB: 0 } } },
+                    DataLabels() {
+                        this._dl = this._dl || { ShowPercentage: false, ShowValue: false, ShowCategoryName: false }
+                        return this._dl
+                    },
+                    Delete() {
+                        const i = seriesList.indexOf(this)
+                        if (i >= 0) seriesList.splice(i, 1)
+                    }
+                })
+                const seriesList = [makeSeries('Series 1')]
+                const item = {
+                    Name: `Chart ${idx}`,
+                    Type: 3,
+                    Left: Number(left) || 0,
+                    Top: Number(top) || 0,
+                    Width: Number(width) || 480,
+                    Height: Number(height) || 300,
+                    Chart: {
+                        ChartType: chartType ?? 51,
+                        _source: null,
+                        _pasted: false,
+                        _lastExport: null,
+                        HasTitle: false,
+                        ChartTitle: { Text: '', Font: { Name: '', Size: 12, Bold: false, Color: 0 } },
+                        HasLegend: true,
+                        Legend: { Position: -4152, Font: { Name: '', Size: 10, Color: 0 } },
+                        ChartArea: { Border: { Color: 0 } },
+                        _groups: new Map(),
+                        ChartGroups(i = 1) {
+                            if (!this._groups.has(i)) this._groups.set(i, { GapWidth: 150 })
+                            return this._groups.get(i)
+                        },
+                        _axes: new Map(),
+                        Axes(i, group = 1) {
+                            const key = `${i}:${group}`
+                            if (!this._axes.has(key)) this._axes.set(key, makeAxis())
+                            return this._axes.get(key)
+                        },
+                        SeriesCollection() {
+                            return {
+                                get Count() { return seriesList.length },
+                                Item: (i) => seriesList[i - 1],
+                                NewSeries() {
+                                    const s = makeSeries(`Series ${seriesList.length + 1}`)
+                                    seriesList.push(s)
+                                    return s
+                                }
+                            }
+                        },
+                        ApplyDataLabels() {
+                            this._dataLabels = true
+                            seriesList.forEach((s) => { s.HasDataLabels = true })
+                        },
+                        SetSourceData(r) { this._source = r },
+                        Paste() { this._pasted = true; return true },
+                        Export(filePath, filterName) {
+                            this._lastExport = { filePath, filterName }
+                            return true
+                        }
+                    },
+                    Delete() {
+                        const pos = ws._charts.indexOf(item)
+                        if (pos >= 0) ws._charts.splice(pos, 1)
+                    }
+                }
+                ws._charts.push(item)
+                return item
+            },
+            AddPicture(filePath, linkToFile, _saveWithDoc, left, top, width, height) {
+                const idx = ws._images.length + 1
+                const item = {
+                    Name: `Picture ${idx}`,
+                    Type: linkToFile ? 11 : 13,
+                    _isPicture: true,
+                    _sourcePath: filePath,
+                    Left: Number(left) || 0,
+                    Top: Number(top) || 0,
+                    Width: Number(width) > 0 ? Number(width) : 240,
+                    Height: Number(height) > 0 ? Number(height) : 160,
+                    LockAspectRatio: -1,
+                    Placement: 2,
+                    Rotation: 0,
+                    AlternativeText: '',
+                    get TopLeftCell() {
+                        const col = Math.max(1, Math.floor((Number(item.Left) || 0) / 64) + 1)
+                        const row = Math.max(1, Math.floor((Number(item.Top) || 0) / 20) + 1)
+                        return new FakeRange(ws, `${colToName(col)}${row}`)
+                    },
+                    get BottomRightCell() {
+                        const col = Math.max(1, Math.floor(((Number(item.Left) || 0) + (Number(item.Width) || 0)) / 64) + 1)
+                        const row = Math.max(1, Math.floor(((Number(item.Top) || 0) + (Number(item.Height) || 0)) / 20) + 1)
+                        return new FakeRange(ws, `${colToName(col)}${row}`)
+                    },
+                    Delete() {
+                        const pos = ws._images.indexOf(item)
+                        if (pos >= 0) ws._images.splice(pos, 1)
+                    }
+                }
+                ws._images.push(item)
+                return item
+            }
+        },
+
+        Pictures() {
+            return {
+                get Count() { return ws._images.length },
+                Item(i) {
+                    if (typeof i === 'number') return ws._images[i - 1]
+                    return ws._images.find((p) => p.Name === i)
+                },
+                Insert(filePath) {
+                    return ws.Shapes.AddPicture(filePath, 0, -1, 0, 0, -1, -1)
+                }
+            }
+        },
+
+        ChartObjects() {
+            return {
+                get Count() { return ws._charts.length },
+                Item(i) {
+                    if (typeof i === 'number') return ws._charts[i - 1]
+                    return ws._charts.find((c) => c.Name === i)
+                },
+                Add(left, top, width, height) {
+                    return ws.Shapes.AddChart2(-1, 51, left, top, width, height)
+                }
+            }
+        },
+
+        PivotTables() {
+            return {
+                get Count() { return ws._pivots.length },
+                Item(i) {
+                    if (typeof i === 'number') return ws._pivots[i - 1]
+                    return ws._pivots.find((p) => p.Name === i)
+                }
+            }
         }
     }
     return ws
@@ -1201,7 +1838,9 @@ export function makeWpsApp(opt = {}) {
         if (spec.evaluate) {
             for (const s of all) {
                 s._evaluate = true
+                s._dynamicArrays = opt.dynamicArrays !== false
                 s._registry = all
+                s._allBooks = bookList
             }
         }
         state.active = all[0]
@@ -1217,6 +1856,12 @@ export function makeWpsApp(opt = {}) {
                     let idx = all.length + 1
                     while (all.some((x) => x.Name === `Sheet${idx}`)) idx++
                     created = makeSheet(`Sheet${idx}`, all, state)
+                    if (spec.evaluate) {
+                        created._evaluate = true
+                        created._dynamicArrays = opt.dynamicArrays !== false
+                        created._registry = all
+                        created._allBooks = bookList
+                    }
                     all.push(created)
                 }
                 state.active = created
@@ -1229,8 +1874,44 @@ export function makeWpsApp(opt = {}) {
             FullName: `C:/tmp/${spec.name}`,
             Path: 'C:/tmp',
             Saved: true,
+            _disableNativePivot: false,
             Sheets: sheets,
             get ActiveSheet() { return state.active },
+            PivotCaches() {
+                if (wb._disableNativePivot) throw new Error('PivotCaches unsupported in host')
+                return {
+                    Create(sourceType, sourceData) {
+                        return {
+                            sourceType,
+                            sourceData,
+                            CreatePivotTable(destRange, pivotName) {
+                                const targetWs = destRange?.sheet || state.active
+                                const fields = new Map()
+                                const dataFields = []
+                                const pt = {
+                                    Name: String(pivotName || `PivotTable${(targetWs?._pivots?.length || 0) + 1}`),
+                                    dest: destRange?.addr || 'A1',
+                                    sourceAddr: sourceData?.addr || '',
+                                    dataFields,
+                                    PivotFields(col) {
+                                        if (!fields.has(col)) fields.set(col, { Name: col, Orientation: 0 })
+                                        return fields.get(col)
+                                    },
+                                    AddDataField(field, caption, fn) {
+                                        const df = { field: field?.Name || '', caption, fn }
+                                        dataFields.push(df)
+                                        return df
+                                    },
+                                    RefreshTable() { pt._refreshed = true },
+                                    get _fields() { return fields }
+                                }
+                                if (targetWs?._pivots) targetWs._pivots.push(pt)
+                                return pt
+                            }
+                        }
+                    }
+                }
+            },
             /** 切换活动簿：真实 WPS 里点一下标签页就是这个效果 */
             Activate() {
                 activeBook = entry
@@ -1260,13 +1941,29 @@ export function makeWpsApp(opt = {}) {
         get Path() { return b.Path },
         get Saved() { return b.Saved },
         set Saved(v) { b.Saved = v },
+        get _disableNativePivot() { return b._disableNativePivot },
+        set _disableNativePivot(v) { b._disableNativePivot = !!v },
         get Sheets() { return b.Sheets },
         get ActiveSheet() { return b.ActiveSheet },
-        Activate() { return b.Activate() }
+        PivotCaches() { return b.PivotCaches() },
+        Activate() { return b.Activate() },
+        Close(_saveChanges = false) {
+            const idx = bookList.findIndex((entry) => entry.wb === b)
+            if (idx >= 0) {
+                const wasActive = activeBook === bookList[idx]
+                bookList.splice(idx, 1)
+                if (wasActive && bookList.length > 0) {
+                    activeBook = bookList[Math.max(0, idx - 1)]
+                }
+            }
+            return true
+        }
     })
 
     const app = {
         DisplayAlerts: true,
+        ScreenUpdating: true,
+        Calculation: -4105,
         /*
          * 真实 WPS 里 `Workbooks.Item(i)` 和 `ActiveWorkbook` 每次都返回**新的包装对象**：
          * `Item(1) === Item(1)` 为 false。假对象也必须照抄这个脾气，
@@ -1280,6 +1977,22 @@ export function makeWpsApp(opt = {}) {
                         ? bookList[k - 1]
                         : bookList.find((b) => b.name === k)
                     return entry ? wrapBook(entry.wb) : undefined
+                },
+                Add() {
+                    let idx = bookList.length + 1
+                    let name = `工作簿${idx}`
+                    while (bookList.some((b) => b.name === name)) {
+                        idx++
+                        name = `工作簿${idx}`
+                    }
+                    const created = makeBook({
+                        name,
+                        sheetNames: ['Sheet1'],
+                        evaluate: opt.evaluate !== false && bookList.some((b) => b.all?.[0]?._evaluate)
+                    })
+                    bookList.push(created)
+                    activeBook = created
+                    return wrapBook(created.wb)
                 }
             }
         },

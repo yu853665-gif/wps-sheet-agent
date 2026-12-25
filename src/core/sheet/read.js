@@ -6,14 +6,19 @@
  * 从 sheet.js 拆出来的（只搬代码，未改逻辑）。
  */
 import {
-    BACKUP_PREFIX, BULK_CELL_LIMIT, ERR_RE, SPEC_SHEET, app, asArrayArg, attachBook, bookGuards, bookKey, bookLabel, books, boxAddr, cellAt, cellRef, codedError, colToNum, headPreview, isBlankValue, mergeAreasOf, normAddr, numToCol, patchErrorCells, range, rangeBounds, readMatrix, roundSignificant, savedNote, sheet, sheetName, sheetNames, shrinkToUsed, splitBackups, truncTail, usedBounds, workbook
+    BACKUP_PREFIX, BULK_CELL_LIMIT, ERR_RE, SPEC_SHEET, app, asArrayArg, attachBook, bookGuards, bookKey, bookLabel, books, boxAddr, cellAt, cellRef, codedError, colToNum, detectSheetStructure, headPreview, isBlankValue, mergeAreasOf, normAddr, numToCol, patchErrorCells, range, rangeBounds, readMatrix, roundSignificant, savedNote, sheet, sheetName, sheetNames, shrinkToUsed, splitBackups, truncTail, usedBounds, workbook
 } from './base.js'
 
 
 /** context() 的短缓存：多表时每张表都要探测数据区，跨进程调用很贵。 */
 export let _ctxCache = { key: '', at: 0, text: '' }
 
-export const CTX_TTL = 3000
+/** 清空 context() 缓存（写入、清空或表结构变更后调用）。 */
+export function invalidateCtxCache() {
+    _ctxCache = { key: '', at: 0, text: '' }
+}
+
+const CTX_TTL = 3000
 
 
 export function context(opt = {}) {
@@ -37,7 +42,8 @@ export function context(opt = {}) {
      * 上下文里的「学院A：行管/环工」会继续用旧清单，直到 TTL 到期 ——
      * 而那正好是多簿协同里最常变的部分。
      */
-    const cacheKey = `${wb.FullName || wb.Name || ''}|${opt.maxSheets || 20}|` +
+    const activeName = sheetName(wb.ActiveSheet)
+    const cacheKey = `${wb.FullName || wb.Name || ''}|${activeName}|${opt.maxSheets || 20}|` +
         `${allBooks.map((b) => `${bookLabel(b)}:${(() => { try { return b.Sheets.Count || 0 } catch { return 0 } })()}`).join(',')}|` +
         `${allBooks.length}`
     if (_ctxCache.key === cacheKey && Date.now() - _ctxCache.at < CTX_TTL) {
@@ -45,7 +51,6 @@ export function context(opt = {}) {
     }
 
     const max = Number.isFinite(opt.maxSheets) ? opt.maxSheets : 20
-    const activeName = sheetName(wb.ActiveSheet)
     const names = sheetNames(wb)
     /*
      * 备份表不进清单，只留一句数量。
@@ -86,15 +91,16 @@ export function context(opt = {}) {
                 const b = usedBounds(ws)
                 if (b.row2 > 1 || b.col2 > 1) {
                     const head = headPreview(ws, b)
+                    const hRowNum = (head && head.headerRow) || 1
                     const sig = head
-                        ? `${b.col2}|${head.raw.map((v) => String(v).split(name).join('§')).join('\u0001')}`
+                        ? `${b.col2}|r${hRowNum}|${head.raw.map((v) => String(v).split(name).join('§')).join('\u0001')}`
                         : ''
                     let headPart = ''
                     if (head) {
                         if (sig === headSig && headOwner >= 0) {
-                            headPart = `｜表头同第 ${headOwner + 1} 张`
+                            headPart = `｜表头行${hRowNum}（同第 ${headOwner + 1} 张）`
                         } else {
-                            headPart = `｜表头：${head.text}${head.note ? `（${head.note}）` : ''}`
+                            headPart = `｜表头行${hRowNum}：${head.text}${head.note ? `（${head.note}）` : ''}`
                             headSig = sig
                             headOwner = i
                         }
@@ -387,14 +393,19 @@ export function detectHeaderRow(matrix, maxScan = 6) {
         const fill = cells.length / width
         const allText = cells.every((v) => typeof v === 'string')
         const distinct = new Set(cells.map((v) => String(v).trim())).size / cells.length
-        const noNumeric = cells.every((v) => typeof v !== 'number' &&
-            !/^-?\d+(\.\d+)?%?$/.test(String(v).trim()))
+        const numCount = cells.filter((v) => typeof v === 'number' ||
+            (typeof v === 'string' && /^-?\d+(\.\d+)?%?$/.test(v.trim()))).length
+        const idLikeCount = cells.filter((v) => typeof v === 'string' && /^\d{6,}$/.test(v.trim())).length
+        const noNumeric = numCount === 0
         const next = matrix[i + 1] || []
         const nextHasNumber = next.some((v) => typeof v === 'number' ||
             (typeof v === 'string' && NUMERIC_TEXT_RE.test(v.trim())))
         let score = fill * 2 + (allText ? 1.5 : 0) + distinct + (noNumeric ? 1 : 0) + (nextHasNumber ? 1.5 : 0)
         // 合并标题行：一两格字撑起一张宽表 —— 典型的大标题
-        if (cells.length <= 2 && width >= 5) score -= 3
+        if (cells.length <= 2 && width >= 4) score -= 3
+        // 数据行惩罚：含长数字编号（如学号 20260301）或数值占比 >= 30%
+        if (idLikeCount > 0) score -= 2.5
+        if (cells.length >= 3 && numCount / cells.length >= 0.3) score -= 2.5
         if (score > best.score) best = { rel: i + 1, score }
     }
     const rel = best.rel
@@ -702,7 +713,7 @@ export function keyDupNote(head, kd) {
  * GPA 列存成文本时 `>=3.5` 按文本比较，可能全真或全假，而值看起来完全正常。
  * 不点名的话模型只会照着假数据继续算。
  */
-export function scanNumericText(matrix, b) {
+function scanNumericText(matrix, b) {
     let count = 0
     let idLike = 0
     const samples = []
@@ -771,7 +782,7 @@ export function read(target, opt = {}) {
      * 再由字符预算砍到 150 行 —— 真机上这一下就是几秒到十几秒。
      * 只是粗估，最终仍由字符预算精确裁；估少了会由 budgetCut 补足分页。
      */
-    if (!explicitRows) {
+    if (!explicitRows && !opt.noBudget) {
         const hintChars = Number.isFinite(opt.maxChars) && opt.maxChars > 0 ? opt.maxChars : 12000
         /* 预估算列数时用「实际用到的列」：A1:AZ1000 里 AZ 之后全是空列，不该按 52 列估 */
         let estCols = b.cols
@@ -898,10 +909,10 @@ export function read(target, opt = {}) {
     let keepRows = values.length
     let keepCols = values.length ? values[0].length : 0
     /*
-     * 尾部整行/整列空白只在「整表/整列收缩」或超大规模稀疏区域（>400 格且非公式模式）时裁掉；
+     * 尾部整行/整列空白只在「整表/整列收缩」或较大范围稀疏区域（>400 格，或 ≥50 行且 ≥150 格，非公式模式）时裁掉；
      * 小范围显式读取（如 A1:A3、K1:K3 核对公式）按请求尺寸原样返回，避免吞掉未重算的公式行。
      */
-    if (auto || clipped || (!opt.formula && b.rows * b.cols > 400)) {
+    if (auto || clipped || (!opt.formula && (b.rows * b.cols > 400 || (b.rows >= 50 && b.rows * b.cols >= 150)))) {
         while (keepRows > 1 && values[keepRows - 1].every(isBlankValue)) keepRows--
         while (keepCols > 1 && values.slice(0, keepRows).every((row) => isBlankValue(row[keepCols - 1]))) keepCols--
     }
@@ -1164,7 +1175,7 @@ export function read(target, opt = {}) {
         } : {}),
         // 别换着窗口重读：这一段就是按预算算好的，按 nextOffset 续读最省轮次。
         ...(hasMore
-            ? { hint: `本次返回第 ${offset + 1}~${offset + examined} 行（共 ${totalRows} 行）。继续读用 offset:${offset + examined}；做去重/计数/求均值请改用 profile_range。` }
+            ? { hint: `本次返回第 ${offset + 1}~${offset + examined} 行（共 ${totalRows} 行）。继续读用 offset:${offset + examined}；做去重/计数/求均值请改用 profile_range；做筛选导出、多表合并去重或按列拆分成多张分表请直接用 filter_to_sheet（支持 sources/splitBy/dedupeBy），切勿分页搬运全表！` }
             : {}),
         ...(omittedRows || omittedCols
             ? { blankTrailing: `${omittedRows} 行 × ${omittedCols} 列尾部空白已省略` }
@@ -1201,8 +1212,81 @@ export function read(target, opt = {}) {
                     '若仍为空，用 formula:true 读出公式原文核对引用地址。'
             }
             : verify ? { verify } : {}),
-        values: out
+        ...(() => {
+            const conds = Array.isArray(opt.where) ? opt.where : (opt.where && typeof opt.where === 'object' ? [opt.where] : [])
+            if (!conds.length || !out.length) return { values: out }
+            const hsR = headerSpec(opt.header, out, b)
+            const hRow = hsR.on ? (out[hsR.rel - 1] || []) : []
+            const startData = hsR.on ? hsR.rel : 0
+            const resolveReadCol = (spec) => {
+                const raw = String(spec ?? '').trim()
+                if (hsR.on) {
+                    const want = normHeader(raw)
+                    const hit = hRow.findIndex((x) => normHeader(x) === want)
+                    if (hit >= 0) return hit
+                }
+                if (/^\d+$/.test(raw)) {
+                    const n = Number(raw) - 1
+                    if (n >= 0 && n < b.cols) return n
+                }
+                if (/^[A-Za-z]{1,3}$/.test(raw)) {
+                    const rel = colToNum(raw.toUpperCase()) - b.col1
+                    if (rel >= 0 && rel < b.cols) return rel
+                }
+                throw codedError('ENOENT', `where 条件找不到列「${raw}」`, {
+                    hint: `可用表头：${hRow.slice(0, 12).filter(Boolean).join('、') || '（无）'}（也可传列字母或序号）。`
+                })
+            }
+            const parsed = conds.map((c) => ({ colIdx: resolveReadCol(c.column ?? c.col), op: c.op, value: c.value }))
+            const headerSlice = out.slice(0, startData)
+            const dataRowsFiltered = out.slice(startData).filter((row) => parsed.every((c) => evalCondition(row[c.colIdx], c.op, c.value)))
+            return {
+                filtered: true,
+                whereApplied: true,
+                where: conds,
+                totalDataRows: Math.max(0, out.length - startData),
+                matchedRows: dataRowsFiltered.length,
+                values: [...headerSlice, ...dataRowsFiltered]
+            }
+        })()
     }
+}
+
+/** 统一条件求值器，供 read(where) 与 groupSummary(where / countif / sumif / avgif) 复用。 */
+function evalCondition(val, rawOp, target) {
+    const op = String(rawOp || '=').trim().toLowerCase()
+    if (op === 'empty') return isBlankValue(val)
+    if (op === 'not_empty') return !isBlankValue(val)
+    if (op === 'contains') return String(val ?? '').toLowerCase().includes(String(target ?? '').toLowerCase())
+    if (op === 'not_contains') return !String(val ?? '').toLowerCase().includes(String(target ?? '').toLowerCase())
+    if (op === 'in') {
+        const list = Array.isArray(target) ? target : String(target ?? '').split(/[,，;；]/).map((x) => x.trim())
+        const vs = String(val ?? '').trim()
+        return list.some((x) => String(x ?? '').trim() === vs)
+    }
+    const nv = toNumberish(val)
+    const nt = toNumberish(target)
+    if (op === '>' || op === '>=' || op === '<' || op === '<=') {
+        if (isBlankValue(val)) return false
+        if (nt !== null && nv === null) return false
+    }
+    if (nv !== null && nt !== null) {
+        if (op === '=' || op === '==') return nv === nt
+        if (op === '!=' || op === '<>') return nv !== nt
+        if (op === '>') return nv > nt
+        if (op === '>=') return nv >= nt
+        if (op === '<') return nv < nt
+        if (op === '<=') return nv <= nt
+    }
+    const sv = String(val ?? '').trim()
+    const st = String(target ?? '').trim()
+    if (op === '=' || op === '==') return sv === st
+    if (op === '!=' || op === '<>') return sv !== st
+    if (op === '>') return sv > st
+    if (op === '>=') return sv >= st
+    if (op === '<') return sv < st
+    if (op === '<=') return sv <= st
+    return false
 }
 
 
@@ -1392,10 +1476,25 @@ export function sheetSnapshot(target, opt = {}) {
     const keyConflicts = columns.filter((c) => c.duplicateRows > 0)
     // 整张表实际用到第几行：只给了小区域时也能看出「表比看到的大」
     let sheetRows = null
-    try { sheetRows = usedBounds(ws).row2 } catch { sheetRows = null }
+    let structure = null
+    try {
+        const ub = usedBounds(ws)
+        sheetRows = ub.row2
+        const st = detectSheetStructure(ws, ub)
+        structure = {
+            headerRow: st.headerRow,
+            headerRows: st.headerRows,
+            dataStartRow: st.dataStartRow,
+            dataEndRow: st.dataEndRow,
+            dataRowCount: st.dataRowCount,
+            keyCol: st.keyCol,
+            columnMap: (st.columns || []).filter((c) => c.name).map((c) => `${c.colLetter}:${c.name}`)
+        }
+    } catch { /* ignore */ }
     return {
         sheet: sn,
         address: addr,
+        ...(structure ? { structure } : {}),
         rows: data.length,          // 实际参与统计的行数（样本行数）
         // 抽样必须写在明面上：早期只返回 29 行，用户据此以为「表不大」，
         // 于是直接对 4986 行做了不可逆排序。
@@ -1453,16 +1552,35 @@ export function find(target, what, opt = {}) {
     if (!found) return { sheet: sn, found: false, matches: [] }
     const matches = []
     const max = Number.isFinite(opt.max) ? opt.max : 50
+    const firstAddr = String(found.Address()).replace(/\$/g, '')
+    const seen = new Set()
     let cur = found
-    while (cur && matches.length < max) {
+    let hasMore = false
+    while (cur) {
+        const addr = String(cur.Address()).replace(/\$/g, '')
+        if (seen.has(addr)) break
+        if (matches.length >= max) {
+            hasMore = true
+            break
+        }
+        seen.add(addr)
         // 地址去掉 $：与 read_range / selection 的地址风格一致，
         // 模型直接拿它去 write_range 时不用再猜要不要带 $
         matches.push({
-            address: String(cur.Address()).replace(/\$/g, ''),
+            address: addr,
             row: cur.Row,
             column: cur.Column
         })
-        cur = cur.Next
+        // 真实 WPS/Excel COM 中 Range.Next 是右侧相邻格而非下一个查找命中，必须优先用 r.FindNext(cur)
+        let next = null
+        try {
+            if (typeof r.FindNext === 'function') next = r.FindNext(cur)
+            else next = cur.Next
+        } catch { next = null }
+        if (!next) break
+        const nextAddr = String(next.Address()).replace(/\$/g, '')
+        if (nextAddr === firstAddr || seen.has(nextAddr)) break
+        cur = next
     }
     /*
      * 到上限时必须说「还有」。
@@ -1471,7 +1589,7 @@ export function find(target, what, opt = {}) {
      * 模型会当成「一共就 50 个」，据此算比例、做去重，结论直接错一个量级。
      * 这正是之前 read_range 上修过的「静默截断」，find 是漏掉的另一半。
      */
-    const truncated = matches.length >= max && !!cur
+    const truncated = hasMore
     return {
         sheet: sn, found: true, matches,
         truncated,
@@ -1488,11 +1606,11 @@ export function find(target, what, opt = {}) {
 
 
 /** 画像最多扫多少行 / 列（超出按数据区收缩），以及频次榜长度。 */
-export const PROFILE_MAX_ROWS = 20000
+const PROFILE_MAX_ROWS = 20000
 
-export const PROFILE_MAX_COLS = 60
+const PROFILE_MAX_COLS = 60
 
-export const PROFILE_TOP_N = 20
+const PROFILE_TOP_N = 20
 
 
 export const round3 = (v) => (Number.isFinite(v) ? Math.round(v * 1000) / 1000 : v)
@@ -1507,10 +1625,13 @@ export const round3 = (v) => (Number.isFinite(v) ? Math.round(v * 1000) / 1000 :
 export function toNumberish(v) {
     if (typeof v === 'number') return Number.isFinite(v) ? v : null
     if (typeof v !== 'string') return null
-    const t = v.trim().replace(/[,，\s]/g, '').replace(/[%％]$/, '')
+    const raw = v.trim()
+    const isPct = /[%％]$/.test(raw)
+    const t = raw.replace(/[,，\s]/g, '').replace(/[%％]$/, '')
     if (!t) return null
     const n = Number(t)
-    return Number.isFinite(n) ? n : null
+    if (!Number.isFinite(n)) return null
+    return isPct ? n / 100 : n
 }
 
 
@@ -1544,9 +1665,11 @@ export function toNumberish(v) {
  * 也不会把「学院」的数并进「专业」里。表头对不上的列按位置兜底，并在 notes 里说明。
  */
 export function mergeRegions(addresses, opt = {}) {
-    const headerOn = opt.header === undefined ? true : !!opt.header
+    const rawHeader = opt.header
+    const headerOn = rawHeader === false ? false : true
     const notes = []
     let baseHead = null
+    let baseHeadNorm = []
     let cols = 0
     const rows = []
     const skipped = []
@@ -1559,46 +1682,133 @@ export function mergeRegions(addresses, opt = {}) {
             skipped.push(`${rawAddr}（${e.message}）`)
             return
         }
-        const { ws, r, addr, sheetName: sn } = parsed
+        const { ws, r, addr } = parsed
         let b = rangeBounds(r)
         const nb = shrinkToUsed(ws, b)
         if (nb) b = nb
-        const m = readMatrix(ws, r, b, 'value', b.rows)
-        if (!m.length) { skipped.push(`${addr}（空表）`); return }
-
-        const head = headerOn ? (m[0] || []) : []
-        const data = headerOn ? m.slice(1) : m
-        if (k === 0) {
-            baseHead = head
-            cols = Math.max(b.cols, ...m.map((row) => row.length))
+        const mRaw = readMatrix(ws, r, b, 'value', b.rows)
+        if (!mRaw.length) { skipped.push(`${addr}（空表）`); return }
+        // 每源表独立过滤隐藏行（筛选态下 mergeRegions 以前未跳过隐藏行）
+        let m = mRaw
+        if (filterState(ws).on) {
+            const flags = visibleRowFlags(ws, b)
+            if (flags) {
+                const kept = []
+                for (let ri = 0; ri < mRaw.length; ri++) {
+                    if (flags[ri] === false) continue
+                    kept.push(mRaw[ri])
+                }
+                m = kept
+                if (!m.length) { skipped.push(`${addr}（筛选后无可见行）`); return }
+            }
         }
 
-        /* 表头名 -> 基准表的下标；同名找不到就按原位置 */
-        let map = null
-        if (headerOn && baseHead && baseHead.length) {
-            const same = head.length === baseHead.length &&
-                head.every((h, i) => String(h ?? '').trim() === String(baseHead[i] ?? '').trim())
-            if (!same) {
-                map = baseHead.map((h, i) => {
-                    const j = head.findIndex((x) => String(x ?? '').trim() === String(h ?? '').trim())
-                    return j >= 0 ? j : i
-                })
-                const missing = baseHead.filter((h, i) => map[i] === i &&
-                    String(head[i] ?? '').trim() !== String(h ?? '').trim()).map((h) => String(h ?? '').trim() || '（空）')
-                if (missing.length) {
-                    notes.push(`${addr} 的表头与第 1 处不同，按列名对齐；对不上的列：${missing.slice(0, 5).join('、')}`)
+        // 每源独立解析表头行：支持 header:false / 1 / 2 / "auto" / "merge+2" / [2, 1] 异构表头
+        let head = []
+        let data = m
+        if (headerOn) {
+            const srcHdrOpt = Array.isArray(rawHeader) ? rawHeader[k] : rawHeader
+            let rel = 1
+            if (srcHdrOpt === 'auto' || String(srcHdrOpt).toLowerCase() === 'auto') {
+                rel = titleRowAhead(m) ? 2 : headerSpec('auto', m, b).rel
+            } else if (srcHdrOpt !== undefined && srcHdrOpt !== true && srcHdrOpt !== 1 && srcHdrOpt !== '1') {
+                const numHdr = typeof srcHdrOpt === 'number' ? srcHdrOpt : (/^\d+$/.test(String(srcHdrOpt).trim()) ? Number(srcHdrOpt) : null)
+                if (numHdr !== null && numHdr >= 2) {
+                    if (b.row1 >= numHdr) {
+                        // 传入地址已从第 numHdr 行起始（如 A2:N2005 + header:2），首行即真表头
+                        rel = 1
+                    } else if (titleRowAhead(m)) {
+                        rel = Math.min(m.length, numHdr - b.row1 + 1)
+                    } else if (b.row1 === 1 && baseHeadNorm.length &&
+                        (m[0] || []).filter((c) => normHeader(c) && baseHeadNorm.includes(normHeader(c))).length >
+                        (m[Math.min(m.length - 1, numHdr - 1)] || []).filter((c) => normHeader(c) && baseHeadNorm.includes(normHeader(c))).length) {
+                        // 次表首行与主表存在同名表头列而第 numHdr 行无同名列，自动保护按第 1 行对齐
+                        rel = 1
+                        notes.push(`${addr} 首行与主表表头匹配，自动按第 1 行对齐（未跳行）`)
+                    } else if (b.row1 === 1 && !headerSanity(m[0], m[1], b.cols) &&
+                        m[numHdr - 1] && !!headerSanity(m[numHdr - 1], m[numHdr], b.cols)) {
+                        // 多表混用 header:2 但本表首行已是有效表头（如外派表 A1:J421），自动保护不误跳过首行
+                        rel = 1
+                        notes.push(`${addr} 首行已是有效表头，自动按第 1 行对齐（未跳行）`)
+                    } else {
+                        rel = headerSpec(srcHdrOpt, m, b).rel
+                    }
                 } else {
-                    notes.push(`${addr} 的列顺序与第 1 处不同，已按列名对齐`)
+                    rel = headerSpec(srcHdrOpt, m, b).rel
+                }
+            } else if (srcHdrOpt === undefined && titleRowAhead(m)) {
+                // 未显式传 header 且本表首行是合并大标题时自动下移到第 2 行表头
+                rel = 2
+                notes.push(`${addr} 首行为标题行，已自动下移至第 ${b.row1 + 1} 行作表头`)
+            }
+            const hIdx = Math.max(0, Math.min(rel - 1, m.length - 1))
+            head = m[hIdx] || []
+            data = m.slice(hIdx + 1)
+        }
+
+        if (!baseHead) {
+            baseHead = head.slice()
+            baseHeadNorm = baseHead.map((h) => normHeader(h))
+            cols = Math.max(b.cols, baseHead.length, ...data.map((row) => row.length))
+        }
+
+        /* 按规范化表头名对齐并集（异构列自动追加，不发生错列串值）；0 命中时才回退位置映射 */
+        let colMap = null
+        if (headerOn && baseHead && baseHead.length) {
+            const headNorm = head.map((h) => normHeader(h))
+            const same = headNorm.length === baseHeadNorm.length &&
+                headNorm.every((hn, i) => hn === baseHeadNorm[i])
+            if (!same) {
+                const overlap = headNorm.filter((hn) => hn && baseHeadNorm.includes(hn)).length
+                if (overlap > 0) {
+                    colMap = []
+                    for (let j = 0; j < head.length; j++) {
+                        const hn = headNorm[j]
+                        let dst = hn ? baseHeadNorm.indexOf(hn) : -1
+                        if (dst < 0) {
+                            // 异构源的新增列：追加到并集表头尾部
+                            dst = baseHead.length
+                            baseHead.push(head[j])
+                            baseHeadNorm.push(hn)
+                            cols = Math.max(cols, baseHead.length)
+                        }
+                        colMap.push(dst)
+                    }
+                    const missing = baseHead.filter((h, i) => i < baseHeadNorm.length && baseHeadNorm[i] && !headNorm.includes(baseHeadNorm[i]))
+                        .map((h) => String(h ?? '').trim() || '（空）')
+                    if (missing.length) {
+                        notes.push(`${addr} 的表头与第 1 处不同，按列名对齐并集；该表缺少的列留空：${missing.slice(0, 5).join('、')}`)
+                    } else {
+                        notes.push(`${addr} 的列顺序与第 1 处不同，已按列名对齐`)
+                    }
+                } else {
+                    notes.push(`${addr} 与第 1 处无同名列，按位置对齐`)
                 }
             }
         }
 
         for (const row of data) {
-            const out = map ? map.map((j) => (row[j] === undefined ? null : row[j])) : row.slice()
-            while (out.length < cols) out.push(null)
+            let out
+            if (colMap) {
+                out = new Array(cols).fill(null)
+                for (let j = 0; j < colMap.length; j++) {
+                    const dst = colMap[j]
+                    if (dst !== undefined && dst >= 0) out[dst] = row[j] === undefined ? null : row[j]
+                }
+            } else {
+                out = row.slice()
+                while (out.length < cols) out.push(null)
+            }
             rows.push(out)
         }
     })
+
+    // 若后续异构表追加了新列，把前面已收进来的行补齐列宽
+    if (cols > 0) {
+        for (const r of rows) {
+            while (r.length < cols) r.push(null)
+        }
+    }
 
     return {
         matrix: headerOn && baseHead ? [baseHead, ...rows] : rows,
@@ -1669,25 +1879,13 @@ export function groupSummary(target, opt = {}) {
      * 它真正需要的只是把这 10 张表的同一列放在一起数一遍。
      */
     const multi = Array.isArray(target) ? target.filter((x) => x !== null && x !== undefined && String(x).trim()) : null
-    /*
-     * 多区域合并只支持「首行表头」。
-     *
-     * 合并的实现是「按列名把多张表拼成一张长表」，它默认每张表的第 1 行是表头。
-     * header:2 / "auto" 需要逐表先切掉标题行再拼 —— 那是另一个实现，
-     * 与其在这里悄悄按第 1 行处理（结果全错但不报错），不如直接说清怎么改。
-     */
-    if (multi && multi.length > 1 && opt.header !== undefined && opt.header !== true && opt.header !== false) {
-        throw codedError('EARGS', '多区域合并只支持首行表头（header 不传或 true）', {
-            hint: '各表表头不在第 1 行时，分表各算一次：analyze_sheet({sheets:[...], header:2, groupBy, aggs})，或逐表 profile_range。'
-        })
-    }
-    const headerOn = opt.header === undefined ? true : !!opt.header
+    const headerOn = opt.header === undefined ? true : opt.header !== false
     let ws, r, addr, sn, b, matrix
     let merged = null
     /* 跨簿时要点明「这个结论来自哪本簿」——同名表在两本簿里很常见 */
     let bookName = ''
     if (multi && multi.length > 1) {
-        merged = mergeRegions(multi, { header: headerOn })
+        merged = mergeRegions(multi, { header: opt.header })
         matrix = merged.matrix
         /* ws 只用于 exclude，合并模式下取第一处，语义上仍成立 */
         const first = range(multi[0])
@@ -1795,11 +1993,34 @@ export function groupSummary(target, opt = {}) {
                 hint: outside.hint
             })
         }
+        let altHeaderHint = ''
+        if (matrix.length >= 2) {
+            let foundRow = -1
+            const want = normHeader(raw)
+            for (let ri = 0; ri < Math.min(6, matrix.length); ri++) {
+                if (ri === hs.rel - 1) continue
+                const rowCells = matrix[ri] || []
+                if (rowCells.some((c) => normHeader(c) === want)) { foundRow = ri + 1; break }
+            }
+            if (foundRow > 0) {
+                const absR = b.row1 + foundRow - 1
+                const cands = (matrix[foundRow - 1] || []).filter((x) => !isBlankValue(x)).slice(0, 12).map((x) => String(x).trim()).join('、')
+                altHeaderHint = `\n⚠ 疑似真表头在第 ${absR} 行（列名：${cands}），请传 header:${absR} 或调整地址起始行。`
+            } else {
+                const det = detectHeaderRow(matrix, 6)
+                if (det && det.rel !== hs.rel) {
+                    const absR = b.row1 + det.rel - 1
+                    const cands = (matrix[det.rel - 1] || []).filter((x) => !isBlankValue(x)).slice(0, 12).map((x) => String(x).trim()).join('、')
+                    altHeaderHint = `\n⚠ ${det.note}；真实候选列名：${cands}（请传 header:${absR}）。`
+                }
+            }
+        }
         throw codedError('ENOENT', `找不到列「${raw}」（${label}）`, {
-            hint: `区域 ${addr} 的表头是：${headRow.slice(0, 12).map((x) => String(x ?? '')).filter(Boolean).join('、') || '（无表头）'}` +
+            hint: `区域 ${addr} 当前按第 ${b.row1 + hs.rel - 1} 行取到的表头是：${headRow.slice(0, 12).map((x) => String(x ?? '')).filter(Boolean).join('、') || '（无表头）'}` +
                 '。可用表头名、列字母（A/B/C）或序号（1、2、3）。' +
                 (raw.includes('[') ? '\n多列分组请传数组本身（groupBy:["课程","学期"]），不要序列化成字符串。' : '') +
-                (headerWarning ? `\n⚠ ${headerWarning}` : '')
+                (headerWarning ? `\n⚠ ${headerWarning}` : '') +
+                altHeaderHint
         })
     }
 
@@ -1815,41 +2036,87 @@ export function groupSummary(target, opt = {}) {
      * 解析不了也要在报错里说清「别转字符串」。
      */
     opt = { ...opt, groupBy: asArrayArg(opt.groupBy), aggs: asArrayArg(opt.aggs) }
-    const keySpecs = Array.isArray(opt.groupBy) ? opt.groupBy : [opt.groupBy]
-    if (!keySpecs.length) {
-        throw codedError('EARGS', 'groupBy 至少要指定一列', { hint: '传表头名、列字母或序号；多列用数组。' })
+    const rawGroupKeys = Array.isArray(opt.groupBy) ? opt.groupBy : (opt.groupBy ? [opt.groupBy] : [])
+    const allInOne = !rawGroupKeys.length || (rawGroupKeys.length === 1 && String(rawGroupKeys[0]).trim() === '__ALL__')
+    if (allInOne && !(Array.isArray(opt.aggs) && opt.aggs.length) && !opt.where) {
+        throw codedError('EARGS', 'groupBy 至少要指定一列（或传 aggs/where 做全表条件汇总）', { hint: '传表头名、列字母或序号；全表条件计数可传 aggs:[{column:"绩点",fn:"countif",op:">=",value:3.5}]。' })
     }
-    const keyIdxs = keySpecs.map((k, i) => resolveCol(k, i === 0 ? 'groupBy' : `groupBy[${i}]`))
+    const keyIdxs = allInOne ? [] : rawGroupKeys.map((k, i) => resolveCol(k, i === 0 ? 'groupBy' : `groupBy[${i}]`))
     /** 分组列的表头名（用于输出与 sortBy 容错） */
-    const keyHeads = keyIdxs.map((ki) => String(headRow[ki] ?? '').trim() || numToCol(b.col1 + ki))
+    const keyHeads = allInOne ? ['全部'] : keyIdxs.map((ki) => String(headRow[ki] ?? '').trim() || numToCol(b.col1 + ki))
+    const keySpecs = allInOne ? ['全部'] : rawGroupKeys
 
+    const WEIGHT_COL_RE = /(?:学分|权重|权值|人数|数量|份额|占比|系数|课时|credit|weight)/i
     const AGGS = {
         count: (nums, all) => all.length,
         counta: (nums, all) => all.filter((v) => !isBlankValue(v)).length,
         sum: (nums) => nums.reduce((a, v) => a + v, 0),
         avg: (nums) => (nums.length ? nums.reduce((a, v) => a + v, 0) / nums.length : null),
         min: (nums) => (nums.length ? Math.min(...nums) : null),
-        max: (nums) => (nums.length ? Math.max(...nums) : null)
+        max: (nums) => (nums.length ? Math.max(...nums) : null),
+        countif: (nums, all, sp) => all.filter((v) => evalCondition(v, sp.op, sp.value)).length,
+        sumif: (nums, all, sp) => all.filter((v) => evalCondition(v, sp.op, sp.value)).map(toNumberish).filter((x) => x !== null).reduce((a, v) => a + v, 0),
+        avgif: (nums, all, sp) => {
+            const matched = all.filter((v) => evalCondition(v, sp.op, sp.value)).map(toNumberish).filter((x) => x !== null)
+            return matched.length ? matched.reduce((a, v) => a + v, 0) / matched.length : null
+        },
+        wavg: (nums, all, sp, weights) => {
+            let numSum = 0
+            let denSum = 0
+            for (let j = 0; j < all.length; j++) {
+                const v = toNumberish(all[j])
+                const w = toNumberish(weights ? weights[j] : null)
+                if (v !== null && w !== null) {
+                    numSum += v * w
+                    denSum += w
+                }
+            }
+            return denSum !== 0 ? numSum / denSum : null
+        }
     }
 
     const specs = (Array.isArray(opt.aggs) ? opt.aggs : []).map((a) => {
-        const colIdx = resolveCol(a && (a.column ?? a.col), 'aggs.column')
-        const fn = String((a && a.fn) || 'count').toLowerCase()
+        const rawFn = String((a && a.fn) || 'count').toLowerCase()
+        const fn = (rawFn === 'weighted_avg' || rawFn === 'weightedavg') ? 'wavg' : rawFn
+        const rawCol = a && (a.column ?? a.col)
+        const isStarCount = fn === 'count' && (rawCol === undefined || rawCol === null || String(rawCol).trim() === '' || String(rawCol).trim() === '*')
+        const colIdx = isStarCount ? (keyIdxs.length ? keyIdxs[0] : 0) : resolveCol(rawCol, 'aggs.column')
         if (!AGGS[fn]) {
-            throw codedError('EARGS', `不支持的聚合函数：${fn}`, {
-                hint: '可用：count（行数）、counta（该列非空格数）、sum、avg、min、max。'
+            throw codedError('EARGS', `不支持的聚合函数：${rawFn}`, {
+                hint: '可用：count（行数）、counta（非空格数）、sum、avg（算术平均）、wavg（加权平均，需 weightColumn）、min、max、countif、sumif、avgif。'
             })
         }
+        let weightColIdx = null
+        let weightHead = null
+        if (fn === 'wavg') {
+            const wcRaw = a && (a.weightColumn ?? a.weightCol ?? a.weight)
+            if (wcRaw === undefined || wcRaw === null || String(wcRaw).trim() === '') {
+                const cands = headRow.slice(0, 12).map((x) => String(x ?? '').trim()).filter(Boolean).join('、')
+                throw codedError('EARGS', 'wavg（加权平均）必须指定 weightColumn 权重列', {
+                    hint: `示例：{ column: "${String(headRow[colIdx] ?? '值').trim()}", fn: "wavg", weightColumn: "学分" }。可用表头：${cands || '（无）'}。`
+                })
+            }
+            weightColIdx = resolveCol(wcRaw, 'aggs.weightColumn')
+            weightHead = String(headRow[weightColIdx] ?? '').trim() || numToCol(b.col1 + weightColIdx)
+        }
+        const isCond = fn === 'countif' || fn === 'sumif' || fn === 'avgif'
+        const op = isCond ? String((a && a.op) || '=').trim() : null
+        const value = isCond ? (a && a.value) : undefined
         const digits = Number.isFinite(a && a.digits) ? Math.max(0, Math.min(10, a.digits)) : null
         const headName = String(headRow[colIdx] ?? '').trim() || numToCol(b.col1 + colIdx)
+        const condSuffix = isCond ? `(${op}${value !== undefined ? value : ''})` : ''
         const label = String((a && (a.as || a.name)) || '').trim() ||
-            `${fn === 'count' ? '行数' : fn === 'counta' ? `${headName}非空` : `${fn === 'avg' ? '平均' : fn === 'sum' ? '合计' : fn === 'min' ? '最小' : '最大'}${headName}`}`
-        return { colIdx, fn, digits, label }
+            `${fn === 'count' ? '行数' : fn === 'counta' ? `${headName}非空` : fn === 'wavg' ? `加权平均${headName}` : fn === 'countif' ? `${headName}满足${condSuffix}数` : fn === 'sumif' ? `${headName}条件合计${condSuffix}` : fn === 'avgif' ? `${headName}条件均值${condSuffix}` : `${fn === 'avg' ? '平均' : fn === 'sum' ? '合计' : fn === 'min' ? '最小' : '最大'}${headName}`}`
+        return { colIdx, fn, weightColIdx, weightHead, op, value, digits, label }
     })
+    const usedArithAvg = specs.some((s) => s.fn === 'avg' || s.fn === 'avgif')
+    const weightCandidates = headRow.slice(0, b.cols).map((h) => String(h ?? '').trim()).filter((h) => h && WEIGHT_COL_RE.test(h))
+    const usedWeighted = specs.filter((s) => s.fn === 'wavg')
     if (!specs.length) {
-        // 没给聚合时默认「每组行数」，这是最常见的诉求
-        specs.push({ colIdx: keyIdxs[0], fn: 'count', digits: null, label: '行数' })
+        specs.push({ colIdx: allInOne ? 0 : keyIdxs[0], fn: 'count', digits: null, label: '行数' })
     }
+    const whereRaw = Array.isArray(opt.where) ? opt.where : (opt.where && typeof opt.where === 'object' ? [opt.where] : [])
+    const whereConds = whereRaw.map((c) => ({ colIdx: resolveCol(c.column ?? c.col, 'where.column'), op: c.op, value: c.value }))
 
     const excludedBoxes = []
     const excludeList = Array.isArray(opt.exclude)
@@ -1862,20 +2129,28 @@ export function groupSummary(target, opt = {}) {
         try { excludedBoxes.push(rangeBounds(ws.Range(normAddr(local)))) } catch { /* 无效地址忽略 */ }
     }
 
-    const flags = filterState(ws).on ? visibleRowFlags(ws, b) : null
+    const flags = (!merged && filterState(ws).on) ? visibleRowFlags(ws, b) : null
+    const skipEmpty = opt.skipEmpty !== false
     const groups = new Map()
     let rows = 0
     let blankKeys = 0
     let skippedHidden = 0
+    let skippedEmptyRows = 0
+    let skippedByWhere = 0
 
     for (let i = dataStart; i < matrix.length; i++) {
         const absRow = b.row1 + i
         if (flags && flags[i] === false) { skippedHidden++; continue }
         const line = matrix[i] || []
+        if (skipEmpty && line.every(isBlankValue)) { skippedEmptyRows++; continue }
         if (excludedBoxes.some((eb) => absRow >= eb.row1 && absRow <= eb.row2 &&
-            b.col1 + keyIdxs[0] >= eb.col1 && b.col1 + keyIdxs[0] <= eb.col2)) continue
+            b.col1 + (keyIdxs[0] || 0) >= eb.col1 && b.col1 + (keyIdxs[0] || 0) <= eb.col2)) continue
+        if (whereConds.length && !whereConds.every((c) => evalCondition(line[c.colIdx], c.op, c.value))) {
+            skippedByWhere++
+            continue
+        }
 
-        const keyVals = keyIdxs.map((ki) => {
+        const keyVals = allInOne ? ['全部'] : keyIdxs.map((ki) => {
             const v = line[ki]
             return isBlankValue(v) ? '（空）' : String(v).trim()
         })
@@ -1885,13 +2160,16 @@ export function groupSummary(target, opt = {}) {
         const key = keyVals.join(' | ')
         let g = groups.get(key)
         if (!g) {
-            g = { key, keys: keyVals, rows: 0, cells: specs.map(() => []) }
+            g = { key, keys: keyVals, rows: 0, cells: specs.map(() => []), weights: specs.map(() => []) }
             groups.set(key, g)
         }
         g.rows++
         for (let k = 0; k < specs.length; k++) {
             const v = line[specs[k].colIdx]
             g.cells[k].push(v)
+            if (specs[k].weightColIdx !== null && specs[k].weightColIdx !== undefined) {
+                g.weights[k].push(line[specs[k].weightColIdx])
+            }
         }
     }
 
@@ -1905,9 +2183,10 @@ export function groupSummary(target, opt = {}) {
         for (let k = 0; k < specs.length; k++) {
             const sp = specs[k]
             const all = g.cells[k]
+            const wts = g.weights[k]
             const nums = all.map(toNumberish).filter((x) => x !== null)
-            let val = AGGS[sp.fn](nums, all)
-            if (sp.fn === 'avg' && !nums.length) aggNulls[k]++
+            let val = AGGS[sp.fn](nums, all, sp, wts)
+            if ((sp.fn === 'avg' || sp.fn === 'wavg') && val === null) aggNulls[k]++
             if (typeof val === 'number') val = round(val, sp.digits)
             out[sp.label] = val
         }
@@ -2171,10 +2450,23 @@ export function groupSummary(target, opt = {}) {
         groups: shown,
         coverage: {
             rows,
+            ...(whereConds.length ? { whereApplied: true, skippedByWhere } : {}),
+            ...(skippedEmptyRows ? { skippedEmptyRows, emptyRowsNote: `已自动跳过 ${skippedEmptyRows} 行全空行；如需计入空行请传 skipEmpty:false。` } : {}),
+            ...(usedArithAvg ? { avgBasis: 'arithmetic_mean' } : {}),
             ...(blankKeys ? { blankKeys, blankNote: `${blankKeys} 行的分组列为空，已归入「（空）」` } : {}),
             ...(skippedHidden ? { skippedHidden } : {}),
             ...(aggNulls.some((n) => n) ? { aggsWithoutNumbers: specs.filter((_, k) => aggNulls[k]).map((s) => s.label) } : {})
         },
+        ...(whereConds.length ? { whereApplied: true, where: whereRaw, skippedByWhere } : {}),
+        ...(specs.some((s) => s.fn === 'count') ? { countNote: 'count 统计的是非全空数据行数（若该列存在空格会被计入）；仅计某列非空值请改用 fn:"counta"。' } : {}),
+        ...(usedArithAvg ? {
+            avgNote: weightCandidates.length
+                ? `⚠ 本次 avg 为等权算术平均（非加权平均）；检测到潜在权重列「${weightCandidates.join('、')}」，若需加权口径请改用 fn:"wavg" 并传 weightColumn:"${weightCandidates[0]}"。`
+                : 'avg 为等权算术平均（非加权平均）；如需加权平均请改用 fn:"wavg" 并传 weightColumn。'
+        } : {}),
+        ...(usedWeighted.length ? {
+            weightBasis: usedWeighted.map((s) => `${s.label}=加权(${s.weightHead})`)
+        } : {}),
         /*
          * 默认给 table（首行表头），因为它可以直接当 write_range 的 value ——
          * 分组聚合的用途就是「算完写出去」，再让模型自己拼二维数组只会多一轮。
@@ -2190,7 +2482,7 @@ export function groupSummary(target, opt = {}) {
              * 模型拿到 table 后经常还要「再加工」：改写成 COUNTIF/AVERAGEIF 公式、
              * 或者加一行合计。用户没要求就别加 —— 这里把「下一步是什么」写明。
              */
-            tableNote: 'table 可直接作为 write_range 的 value（首行是表头）。' +
+            tableNote: 'table 已基于全量数据算完，可直接作为 write_range 的 value 写入（首行是表头），无需再逐表 read_range 核验。' +
                 '用户没要求「随源表自动更新」时就直接写这些值，不要改写成公式；' +
                 '也不要自行加合计行 —— 需要会在需求里说。'
         }),

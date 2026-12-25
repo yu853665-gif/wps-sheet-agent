@@ -19,7 +19,34 @@ export const DEFAULT_LLM_CONFIG = {
      * 8192 仍会撞顶，所以放到 16384 —— 上限只是「允许写多长」，
      * 不是预扣费用；实际生成多少 token 才计多少。
      */
-    maxTokens: 16384
+    maxTokens: 16384,
+    /*
+     * 推理模型思考强度：'auto'（默认不显式传参，零 400 风险）| 'off' | 'low' | 'medium' | 'high'
+     */
+    reasoningEffort: 'auto'
+}
+
+/**
+ * 按模型家族安全注入思考强度 / 开关参数（auto 不加任何字段）。
+ * 上游若不支持这些字段，retryableBadRequestBody 会自动剥离重试。
+ * @param {object} body 请求体
+ * @param {object} cfg LLM 配置
+ * @returns {object}
+ */
+export function applyReasoningParams(body, cfg) {
+    const out = { ...(body || {}) }
+    const eff = String(cfg?.reasoningEffort || 'auto').toLowerCase().trim()
+    if (!eff || eff === 'auto') return out
+    const model = String(cfg?.model || out.model || '')
+    if (eff === 'off') {
+        if (/\b(o1|o3|o4|gpt-5)/i.test(model)) out.reasoning_effort = 'low'
+        else out.enable_thinking = false
+        return out
+    }
+    if (eff === 'low' || eff === 'medium' || eff === 'high') {
+        out.reasoning_effort = eff
+    }
+    return out
 }
 
 /**
@@ -91,7 +118,11 @@ function proxyUrl(config) {
  */
 function buildHeaders(config, useProxy) {
     const headers = { 'Content-Type': 'application/json' }
-    if (!useProxy) {
+    if (useProxy) {
+        // 本地服务端启用 --token 时，经由 /llm/chat 代理也必须带上桥接令牌
+        const pt = String(config.proxyToken || '').trim()
+        if (pt) headers['X-Agent-Token'] = pt
+    } else {
         headers.Authorization = `Bearer ${config.apiKey}`
         /*
          * 直连 OpenCode 网关必须带 x-opencode-session，缺了就是 400 MissingSessionID。
@@ -123,7 +154,7 @@ function isOpencodeGateway(baseUrl) {
  * reset(ms) 用于流式：收到数据就重新计时，等的是「多久没有新数据」，
  * 而不是「总共多久」—— 长回答本来就要几分钟，不能整体掐断。
  *
- * @param {AbortSignal} [signal] 用户取消
+ * @param {AbortSignal | null | undefined} signal 用户取消
  * @param {number} ms 超时毫秒
  */
 function makeDeadline(signal, ms) {
@@ -193,6 +224,37 @@ function timeoutMessage(kind, ms) {
  * @param {AbortSignal} [signal] 取消信号
  * @returns {Promise<Response>} 已确认 ok 的响应
  */
+/**
+ * HTTP 400/422 参数兼容性自动降级重试（代理路径与直连路径共用）：
+ *   - max_tokens 过大时自动折半重试
+ *   - 上游拒绝 reasoning_effort / enable_thinking / thinking 时自动剥离重试
+ *   - 老版兼容网关拒绝 stream_options 时自动剥离重试
+ */
+function retryableBadRequestBody(body, status, text) {
+    if (status !== 400 && status !== 422) return null
+    const tooBig = /max[_\s-]?tokens?/i.test(text) && Number(body.max_tokens) > 2048
+    if (tooBig) {
+        const smaller = Math.max(2048, Math.floor(Number(body.max_tokens) / 2))
+        lastLimitNote = `上游不接受 max_tokens=${body.max_tokens}，已自动降到 ${smaller}`
+        return { ...body, max_tokens: smaller }
+    }
+    const hasThinkingParam = body.reasoning_effort !== undefined || body.enable_thinking !== undefined || body.thinking !== undefined
+    if (hasThinkingParam && /reasoning[_\s-]?effort|enable[_\s-]?thinking|thinking|extra[_\s-]?forbidden|unrecognized|unknown\s+field|invalid\s+param/i.test(text)) {
+        const stripped = { ...body }
+        delete stripped.reasoning_effort
+        delete stripped.enable_thinking
+        delete stripped.thinking
+        lastLimitNote = '上游不支持思考强度参数，已自动忽略并重试'
+        return stripped
+    }
+    if (body.stream_options && /stream[_\s-]?options|include[_\s-]?usage/i.test(text)) {
+        const stripped = { ...body }
+        delete stripped.stream_options
+        return stripped
+    }
+    return null
+}
+
 async function requestCompletion(cfg, body, signal) {
     const proxy = proxyUrl(cfg)
     let failure = null
@@ -207,14 +269,18 @@ async function requestCompletion(cfg, body, signal) {
             })
             if (res.ok) return res
             const text = await res.text().catch(() => '')
-            failure = { status: res.status, message: text.slice(0, 500) }
+            const degraded = retryableBadRequestBody(body, res.status, text)
+            if (degraded) return requestCompletion(cfg, degraded, signal)
+            const fromUpstream = res.headers?.get?.('x-llm-proxy-upstream') === '1'
+            failure = { status: res.status, message: text.slice(0, 500), fromUpstream }
         } catch (e) {
             // 用户主动停止、或已经超时：都不要当作「代理不可用」再回落一次
             if (signal?.aborted) throw e
-            failure = { status: 0, message: `代理不可用：${e?.message || e}` }
+            failure = { status: 0, message: `代理不可用：${e?.message || e}`, fromUpstream: false }
         }
 
-        const retryable = !failure.status || failure.status >= 500 || failure.status === 404
+        // 上游真实返回的 5xx 不应误判为「本地代理不可用」而回落直连 CORS
+        const retryable = !failure.fromUpstream && (!failure.status || failure.status >= 500 || failure.status === 404)
         if (!retryable || cfg.fallbackDirect === false) {
             throw new Error(`LLM 请求失败（${failure.status || '网络'}）：${failure.message}`)
         }
@@ -228,26 +294,8 @@ async function requestCompletion(cfg, body, signal) {
     })
     if (!res.ok) {
         const text = await res.text().catch(() => '')
-        /*
-         * 上游嫌 max_tokens 太大时自动折半重试。
-         *
-         * 各家网关对输出上限的容忍度不一样（有的 8192、有的 4096），
-         * 直接 400 会让用户看到一条跟「放开了思考」毫无关系的报错。
-         * 只在错误文本明确提到 max_tokens 时才这样做 —— 别的 400（比如模型名错）
-         * 重试一次只是浪费一次往返。
-         */
-        const tooBig = res.status === 400 && /max[_\s-]?tokens?/i.test(text) && Number(body.max_tokens) > 2048
-        if (tooBig) {
-            const smaller = Math.max(2048, Math.floor(Number(body.max_tokens) / 2))
-            lastLimitNote = `上游不接受 max_tokens=${body.max_tokens}，已自动降到 ${smaller}`
-            return requestCompletion(cfg, { ...body, max_tokens: smaller }, signal)
-        }
-        // 部分旧版 OpenAI 兼容网关不认 stream_options，报 400 时自动剥离重试一次
-        if (res.status === 400 && body.stream_options && /stream[_\s-]?options|include[_\s-]?usage/i.test(text)) {
-            const stripped = { ...body }
-            delete stripped.stream_options
-            return requestCompletion(cfg, stripped, signal)
-        }
+        const degraded = retryableBadRequestBody(body, res.status, text)
+        if (degraded) return requestCompletion(cfg, degraded, signal)
         const hint = proxy ? '（代理与直连均失败；直连常被服务商 CORS 拦截）' : ''
         throw new Error(`LLM 请求失败（${res.status}）：${text.slice(0, 500)}${hint}`)
     }
@@ -318,6 +366,110 @@ export function normalizeUsageMetrics(rawUsage, timing = {}) {
 }
 
 /**
+ * 从正文中剥离内联 <think>...</think> 思考标签（兼容 vLLM / Ollama / LM Studio 等不拆分 reasoning_content 的网关）。
+ * @param {string} raw
+ * @returns {{ content: string, reasoning: string }}
+ */
+export function splitInlineThink(raw) {
+    const text = String(raw ?? '')
+    if (!text || !text.includes('<think>')) return { content: text, reasoning: '' }
+    const thoughts = []
+    let cleaned = text.replace(/<think>([\s\S]*?)<\/think>/gi, (_, inner) => {
+        if (inner && inner.trim()) thoughts.push(inner.trim())
+        return ''
+    })
+    // 处理未闭合的尾部 <think>...（被 max_tokens 截断时）
+    const openIdx = cleaned.search(/<think>/i)
+    if (openIdx >= 0) {
+        const tail = cleaned.slice(openIdx + 7).trim()
+        if (tail) thoughts.push(tail)
+        cleaned = cleaned.slice(0, openIdx)
+    }
+    return {
+        content: cleaned.replace(/^\s*\n+/, ''),
+        reasoning: thoughts.join('\n\n')
+    }
+}
+
+/**
+ * 流式增量 <think>...</think> 分流状态机：
+ * 即使标签被拆在两个 SSE chunk 之间（例如 "<thi" + "nk>"），也能精准分流到 reasoning / content。
+ */
+export function createThinkTagSplitter({ onReasoning, onText } = {}) {
+    const OPEN = '<think>'
+    const CLOSE = '</think>'
+    let inThink = false
+    let pending = ''
+    let sawContent = false
+
+    const partialTagLen = (buf, tag) => {
+        const low = buf.toLowerCase()
+        const max = Math.min(buf.length, tag.length - 1)
+        for (let k = max; k >= 1; k--) {
+            if (low.endsWith(tag.slice(0, k))) return k
+        }
+        return 0
+    }
+
+    const emitText = (s) => {
+        if (!s) return
+        // 刚结束 </think> 后跳过紧邻的纯空白换行，避免正文开头多出空行
+        let out = s
+        if (!sawContent) {
+            out = out.replace(/^\s+/, '')
+            if (!out) return
+            sawContent = true
+        }
+        if (onText) onText(out)
+    }
+
+    const push = (chunk) => {
+        if (!chunk) return
+        pending += chunk
+        while (pending.length) {
+            if (inThink) {
+                const idx = pending.toLowerCase().indexOf(CLOSE)
+                if (idx >= 0) {
+                    const part = pending.slice(0, idx)
+                    if (part && onReasoning) onReasoning(part)
+                    pending = pending.slice(idx + CLOSE.length)
+                    inThink = false
+                    continue
+                }
+                const keep = partialTagLen(pending, CLOSE)
+                const safe = pending.slice(0, pending.length - keep)
+                if (safe && onReasoning) onReasoning(safe)
+                pending = pending.slice(pending.length - keep)
+                break
+            } else {
+                const idx = pending.toLowerCase().indexOf(OPEN)
+                if (idx >= 0) {
+                    const before = pending.slice(0, idx)
+                    if (before) emitText(before)
+                    pending = pending.slice(idx + OPEN.length)
+                    inThink = true
+                    continue
+                }
+                const keep = partialTagLen(pending, OPEN)
+                const safe = pending.slice(0, pending.length - keep)
+                if (safe) emitText(safe)
+                pending = pending.slice(pending.length - keep)
+                break
+            }
+        }
+    }
+
+    const flush = () => {
+        if (!pending) return
+        if (inThink) { if (onReasoning) onReasoning(pending) }
+        else emitText(pending)
+        pending = ''
+    }
+
+    return { push, flush }
+}
+
+/**
  * 调用聊天补全接口（非流式）。
  *
  * @param {object} opt
@@ -325,20 +477,20 @@ export function normalizeUsageMetrics(rawUsage, timing = {}) {
  * @param {Array}  opt.messages 消息数组
  * @param {Array}  [opt.tools] 工具定义
  * @param {AbortSignal} [opt.signal] 取消信号
- * @returns {object} OpenAI 兼容响应体
+ * @returns {Promise<object>} OpenAI 兼容响应体
  */
 export async function chatCompletion(opt) {
     const { config, messages, tools, signal } = opt
     const cfg = { ...DEFAULT_LLM_CONFIG, ...(config || {}) }
     if (!cfg.apiKey) throw new Error('未配置 API Key，请先在设置中填写')
 
-    const body = {
+    const body = applyReasoningParams({
         model: cfg.model,
         messages,
         temperature: cfg.temperature ?? 0.2,
         max_tokens: cfg.maxTokens ?? 16384,
         stream: false
-    }
+    }, cfg)
     if (tools && tools.length) {
         body.tools = tools
         body.tool_choice = 'auto'
@@ -356,6 +508,14 @@ export async function chatCompletion(opt) {
         const res = await requestCompletion(cfg, body, guard.signal)
         const data = await res.json()
         const msg = data?.choices?.[0]?.message
+        if (msg && typeof msg.content === 'string' && msg.content.includes('<think>')) {
+            const split = splitInlineThink(msg.content)
+            msg.content = split.content
+            if (split.reasoning) {
+                const prev = typeof msg.reasoning_content === 'string' ? msg.reasoning_content : ''
+                msg.reasoning_content = prev ? `${prev}\n${split.reasoning}` : split.reasoning
+            }
+        }
         const fallbackChars = String(msg?.content || '').length + String(msg?.reasoning_content || msg?.reasoning || '').length
         if (data && typeof data === 'object') {
             data._metrics = normalizeUsageMetrics(data.usage, { tStart, tFirstToken: 0, tEnd: Date.now(), fallbackChars })
@@ -376,21 +536,21 @@ export async function chatCompletion(opt) {
  * @param {function} opt.onText 文本增量回调
  * @param {function} [opt.onToolCall] 工具调用增量回调
  * @param {AbortSignal} [opt.signal]
- * @returns {object} 汇总后的 { content, toolCalls }
+ * @returns {Promise<object>} 汇总后的 { content, toolCalls }
  */
 export async function chatCompletionStream(opt) {
     const { config, messages, tools, signal, onText, onToolCall, onReasoning } = opt
     const cfg = { ...DEFAULT_LLM_CONFIG, ...(config || {}) }
     if (!cfg.apiKey) throw new Error('未配置 API Key，请先在设置中填写')
 
-    const body = {
+    const body = applyReasoningParams({
         model: cfg.model,
         messages,
         temperature: cfg.temperature ?? 0.2,
         max_tokens: cfg.maxTokens ?? 16384,
         stream: true,
         stream_options: { include_usage: true }
-    }
+    }, cfg)
     if (tools && tools.length) {
         body.tools = tools
         body.tool_choice = 'auto'
@@ -431,6 +591,16 @@ export async function chatCompletionStream(opt) {
     let tFirstToken = 0
     /** 累积中的工具调用：index -> { id, name, args } */
     const toolAcc = new Map()
+    const thinkSplitter = createThinkTagSplitter({
+        onReasoning: (t) => {
+            reasoning += t
+            if (onReasoning) onReasoning(t)
+        },
+        onText: (t) => {
+            content += t
+            if (onText) onText(t)
+        }
+    })
 
     /** 处理一个完整的 SSE 事件块。 */
     const handleChunk = (chunk) => {
@@ -445,6 +615,12 @@ export async function chatCompletionStream(opt) {
                     json = JSON.parse(data)
                 } catch {
                     continue
+                }
+                if (json.error) {
+                    const msg = typeof json.error === 'string'
+                        ? json.error
+                        : (json.error.message || JSON.stringify(json.error))
+                    throw new Error(`LLM 流式响应错误：${msg}`)
                 }
                 if (json.usage && typeof json.usage === 'object') rawUsage = json.usage
                 const choice = json.choices?.[0]
@@ -462,14 +638,25 @@ export async function chatCompletionStream(opt) {
 
                 if (delta.content) {
                     if (!tFirstToken) tFirstToken = Date.now()
-                    content += delta.content
-                    if (onText) onText(delta.content)
+                    thinkSplitter.push(delta.content)
                 }
 
                 if (delta.tool_calls) {
                     if (!tFirstToken) tFirstToken = Date.now()
                     for (const tc of delta.tool_calls) {
-                        const idx = tc.index ?? 0
+                        let idx = tc.index
+                        if (idx === undefined || idx === null) {
+                            // 兼容省略 tc.index 的网关（如部分 Ollama / Gemini 代理）：按 tc.id 匹配或顺序分配新槽位
+                            if (tc.id) {
+                                let matched = null
+                                for (const [k, v] of toolAcc.entries()) {
+                                    if (v.id === tc.id) { matched = k; break }
+                                }
+                                idx = matched !== null ? matched : toolAcc.size
+                            } else {
+                                idx = toolAcc.size ? (toolAcc.size - 1) : 0
+                            }
+                        }
                         if (!toolAcc.has(idx)) {
                             toolAcc.set(idx, { id: tc.id, name: '', args: '' })
                         }
@@ -499,12 +686,15 @@ export async function chatCompletionStream(opt) {
     try {
         while (true) {
             const { value, done } = await reader.read()
-            if (done) break
+            if (done) {
+                const tail = decoder.decode()
+                if (tail) buffer = (buffer + tail).replace(/\r\n/g, '\n')
+                break
+            }
             // 收到数据就把空闲计时器推后：只有「彻底没动静」才算超时
             guard.reset(idle)
-            // 统一换行：部分网关用 CRLF 分隔事件，
-            // 只找 '\n\n' 会一个事件都切不出来，流式内容全丢。
-            buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n')
+            // 先拼接再统一 CRLF，避免 \r 和 \n 恰好落跨在两个分片边界导致漏切事件
+            buffer = (buffer + decoder.decode(value, { stream: true })).replace(/\r\n/g, '\n')
             drain()
         }
 
@@ -515,6 +705,7 @@ export async function chatCompletionStream(opt) {
             handleChunk(buffer.trim())
             buffer = ''
         }
+        thinkSplitter.flush()
     } catch (e) {
         if (guard.timedOut) throw new Error(timeoutMessage('idle', idle))
         throw e
@@ -551,7 +742,11 @@ export function extractReasoning(resp) {
     const msg = resp?.choices?.[0]?.message
     if (!msg) return ''
     const r = msg.reasoning_content ?? msg.reasoning ?? msg.thinking
-    return typeof r === 'string' ? r : ''
+    if (typeof r === 'string' && r) return r
+    if (typeof msg.content === 'string' && msg.content.includes('<think>')) {
+        return splitInlineThink(msg.content).reasoning
+    }
+    return ''
 }
 
 /**
@@ -572,7 +767,7 @@ export function isReasoningModel(model) {
      * 规划只有 220 token，被思考吃光后正文为空，只能把内心独白当计划，
      * 这段假计划还会被塞进历史，模型下一轮照着它「交卷」，一个工具都不调。
      */
-    return /reasoner|-r1|r1-|thinking|think-|qwq|o1|o3|o4|deepseek-r|deepseek-v4/.test(m)
+    return /reasoner|-r1|r1-|thinking|think-|qwq|o1|o3|o4|deepseek-r|deepseek-v4|qwen3|qwen4/.test(m)
 }
 
 /** 从响应中取出工具调用（兼容各家字段命名差异）。 */

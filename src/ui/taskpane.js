@@ -5,13 +5,22 @@
  */
 
 import sheetApi from '../core/sheet.js'
-import { SheetAgent } from '../core/agent.js'
+import wordApi from '../core/word.js'
+import { SheetAgent, buildTurnFactSummary } from '../core/agent.js'
 import { isMutatingCall } from '../core/tools.js'
+import { createWordAgentOptions } from '../core/word-tools.js'
 import { BridgeClient } from '../core/bridge.js'
-import { isMockHost } from '../core/host.js'
-import { installMockApplication } from '../core/wps-mock.js'
-import { mdRender, decodeEntities } from './md.js'
+import { isMockHost, isWordHost } from '../core/host.js'
+import { installMockApplication, installMockWordApplication } from '../core/wps-mock.js'
+import { mdRender, decodeEntities, sanitizeSavedHtml } from './md.js'
 import { createTimeline } from './timeline.js'
+import { attachFactCard } from './fact-card.js'
+import { pruneOldRewindStates, resolveRewindPlan, addUserMsgOps } from './turn-rewind.js'
+import {
+    createRunState, setRunPlan, recordRunStep as recordRunStepState,
+    finalizeRun, renderLiveProgressEl, updateLiveProgressEl,
+    renderRunRecovery as renderRunRecoveryCard, buildResumePrompt
+} from './run-progress.js'
 import {
     esc, escAttr, mdLite, fmtMs, fmtTok, metricsBrief,
     summarizeSessionMetrics, buildErrorCardHtml, attachMetricsBar, attachUndoPill
@@ -19,6 +28,10 @@ import {
 import { createSettingsModal } from './settings-modal.js'
 import { createSessionModal } from './session-modal.js'
 import { createArchiveModal } from './archive-modal.js'
+import { createSlashMenu, getTemplatesForHost, expandSlashCommand } from './slash-menu.js'
+import { buildWelcomeElement } from './welcome-view.js'
+import { describeSelection, createSelectionTracker } from './selection-bar.js'
+import { renderStatusBanner } from './doc-status.js'
 import {
     loadConfig, loadConfigFromService, updateConfig, serviceBase, PRESETS
 } from '../core/config.js'
@@ -95,6 +108,7 @@ const sendBtn = $('btnSend')
 const stopBtn = $('btnStop')
 const toolLogEl = $('toolLog')
 const ctxEl = $('ctxUsage')
+const brandNameEl = document.querySelector('.brand-name')
 const docNameEl = $('docName')
 const docDotEl = $('docDot')
 const streamChk = $('chkStream')
@@ -116,6 +130,7 @@ const btnQuickModelApply = $('btnQuickModelApply')
 const quickRecentSec = $('quickRecentSec')
 const quickRecentList = $('quickRecentList')
 const quickPresetList = $('quickPresetList')
+const quickThinkSeg = $('quickThinkSeg')
 const btnModelOpenSettings = $('btnModelOpenSettings')
 const ctxMenuEl = $('ctxMenu')
 const ctxScaleBadge = $('ctxScaleBadge')
@@ -130,6 +145,7 @@ const confirmTitleEl = $('confirmTitle')
 const confirmDescEl = $('confirmDesc')
 const confirmDetailEl = $('confirmDetail')
 const btnConfirmDeny = $('btnConfirmDeny')
+const btnConfirmAlt = $('btnConfirmAlt')
 const btnConfirmAllow = $('btnConfirmAllow')
 
 /* 选区条 */
@@ -232,9 +248,11 @@ function scrollFollow(el) {
     el.scrollTop = el.scrollHeight
 }
 
-/** 「回到最新」按钮：只在用户翻上去、且内容确实超出一屏时出现。 */
+/** 「回到最新」按钮：只在用户翻上去、且内容确实超出一屏时出现（欢迎页隐藏避免遮挡快捷卡片）。 */
 function updateJump() {
     if (!jumpBtn) return
+    const first = chatEl.firstElementChild
+    if (first && first.classList.contains('welcome')) { jumpBtn.hidden = true; return }
     const away = chatEl.scrollHeight - chatEl.scrollTop - chatEl.clientHeight
     jumpBtn.hidden = !(away > 120 && chatEl.scrollHeight > chatEl.clientHeight + 40)
 }
@@ -313,10 +331,13 @@ let bridgeStatus = false
 let bridgeKey = ''
 /** 当前请求的中止控制器 */
 let abortCtrl = null
-/** 本轮写操作统计、自动存档 ID 与最近表内备份名（用于完成后显示一键回退条） */
+/** 本轮写操作统计、工具调用原始清单、自动存档 ID 与最近表内备份名 */
 let turnWrites = 0
 let turnBackupSheet = ''
 let turnCheckpointId = ''
+let currentUserEntry = null
+let turnToolCalls = []
+let liveProgressEl = null
 const turnWriteTools = new Set()
 let lastTurnBubble = null
 let lastDocBadgeKey = null
@@ -378,9 +399,10 @@ function appendMsg(role, html, persist = true, noScroll = false) {
     wrap.className = `msg ${role}`
     const bubble = document.createElement('div')
     bubble.className = 'bubble'
-    bubble.innerHTML = html
+    bubble.innerHTML = sanitizeSavedHtml(html)
     wrap.appendChild(bubble)
     if (role === 'assistant') addMsgOps(bubble)
+    if (role === 'user') addUserMsgOps(bubble)
     if (role === 'assistant') lastTurnBubble = bubble
     chatEl.appendChild(wrap)
     if (!noScroll) autoScroll()
@@ -423,6 +445,7 @@ function addMsgOps(bubble) {
 
 /** 保存防抖：连续追加消息时不要每次都写盘。 */
 const SAVE_DEBOUNCE = 600
+const SAVE_DEBOUNCE_STREAM = 3500
 /** 单个会话最多留多少条消息（与服务端上限一致）。 */
 const SESSION_MAX_MESSAGES = 400
 /** 旧版 sessionStorage 键，仅用于一次性迁移。 */
@@ -439,11 +462,15 @@ let saveTimer = null
 let saveChain = Promise.resolve()
 let sessionDirty = false
 
-/** 当前文档名（会话列表里用于区分「那次改的是哪张表」）。 */
+let _cachedDocName = ''
+/** 当前文档名（会话列表里用于区分「那次改的是哪份文档/表格」）。 */
 function currentDocName() {
+    if (streaming && _cachedDocName) return _cachedDocName
+    if (_cachedDocName) return _cachedDocName
     try {
-        const info = sheetApi.workbookInfo()
-        return info.open ? (info.name || '') : ''
+        const info = isWordHost() ? wordApi.docInfo({ fast: true }) : sheetApi.workbookInfo()
+        _cachedDocName = info.open ? (info.name || '') : ''
+        return _cachedDocName
     } catch {
         return ''
     }
@@ -469,122 +496,50 @@ function syncSaved(bubble, html) {
     touchSession()
 }
 
-/* ---------------- 执行断点 ----------------
- *
- * 会话存档里本来就有 agent 的对话上下文（history/recap/turns），
- * 但那说的是「聊过什么」，不是「改到哪一步了」：
- * 模型只存 user/assistant 文本，工具层的执行记录一条都没留下。
- *
- * 于是关掉面板再打开，用户看到的是一张已经改过的表 + 一段没有结尾的对话，
- * 完全不知道自己上次做到第几步、哪一步失败了。
- *
- * 这里只记摘要（每步一行、几十字节），不记工具返回值 ——
- * 完整返回值动辄几 KB，几十步就是几百 KB，塞进 localStorage 早晚爆；
- * 而恢复时最该做的是「重新读一遍确认现状」，不是相信一份旧快照。
+/* ---------------- 执行断点与结构化进度 ----------------
+ * 具体状态逻辑已抽到 ./run-progress.js（兼容旧版 session.run = { at, steps, done }）。
  */
-
-/** 最多记这么多步。超出丢最早的：越靠后的步骤越接近断点。 */
-const RUN_MAX_STEPS = 80
 
 /** 取（或建立）当前会话的执行记录。 */
 function runOfSession() {
     if (!currentSession) return null
     if (!currentSession.run || typeof currentSession.run !== 'object') {
-        currentSession.run = { at: new Date().toISOString(), steps: [], done: false }
+        currentSession.run = createRunState('', isWordHost() ? 'word' : 'sheet')
     }
     if (!Array.isArray(currentSession.run.steps)) currentSession.run.steps = []
+    if (!Array.isArray(currentSession.run.plan)) currentSession.run.plan = []
     return currentSession.run
 }
 
-/** 记一步。工具名 + 目标地址 + 成败，就这些。 */
-function recordRunStep(name, args, result) {
+/** 挂载或刷新过程容器内嵌的实时进度条。 */
+function syncLiveProgress() {
+    const run = currentSession && currentSession.run
+    if (!run) return
+    const hasPlan = Array.isArray(run.plan) && run.plan.length > 0
+    const stepCount = Array.isArray(run.steps) ? run.steps.length : 0
+    if (!hasPlan && stepCount < 3) return
+    if (!liveProgressEl || !liveProgressEl.isConnected) {
+        const g = timeline.ensureTraceGroup()
+        if (!g || !g.body) return
+        liveProgressEl = renderLiveProgressEl(run)
+        g.body.insertBefore(liveProgressEl, g.body.firstChild)
+    } else {
+        updateLiveProgressEl(liveProgressEl, run)
+    }
+}
+
+/** 记一步并持久化到会话 run。 */
+function recordRunStep(name, args, result, mutated = false) {
     const run = runOfSession()
     if (!run) return
-    const a = args || {}
-    const r = result || {}
-    const addr = a.address || a.total || a.from || a.out ||
-        (Array.isArray(a.sheets) ? a.sheets.join('、') : '')
-    run.steps.push({
-        tool: String(name || ''),
-        ...(addr ? { addr: String(addr).slice(0, 90) } : {}),
-        ok: !r.error,
-        ...(r.error ? { err: String(r.error).slice(0, 120) } : {})
-    })
-    if (run.steps.length > RUN_MAX_STEPS) {
-        run.steps.splice(0, run.steps.length - RUN_MAX_STEPS)
-    }
-    run.done = false
+    recordRunStepState(run, name, args, result, mutated)
+    syncLiveProgress()
     touchSession()
 }
 
-/**
- * 封口：这一轮任务结束了（成功、失败、用户中止都算）。
- *
- * 只有「页面被关掉/刷新」时 finally 不会执行，run 才会停在 done:false ——
- * 那正好就是我们想检测的那一种中断。
- */
-function sealRun() {
-    const run = currentSession && currentSession.run
-    if (!run || run.done) return
-    run.done = true
-    run.finishedAt = new Date().toISOString()
-    touchSession()
-}
-
-/** 一步的短描述：`write_range 汇总!B4`。 */
-function stepLabel(s) {
-    if (!s) return ''
-    return s.addr ? `${s.tool} ${s.addr}` : String(s.tool || '')
-}
-
-/** `14:03` 这种短时间。 */
-function shortTime(iso) {
-    try {
-        return new Date(iso).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
-    } catch { return '' }
-}
-
-/**
- * 上次执行中断了：在对话流末尾放一张卡，给一个「接着做」。
- *
- * 不做自动续跑 —— 面板可能已经关了几个小时，表格也可能被用户手改过。
- * 自动接着跑等于拿一份过期计划去改现在的表；这里只负责把断点说清楚，
- * 由人决定是否继续。
- */
+/** 在对话流末尾渲染断点续跑卡片。 */
 function renderRunRecovery(run) {
-    if (!run || run.done || !Array.isArray(run.steps) || !run.steps.length) return
-    const okCount = run.steps.filter((s) => s.ok).length
-    const bad = run.steps.length - okCount
-    const last = run.steps[run.steps.length - 1]
-    const when = shortTime(run.at)
-
-    const wrap = document.createElement('div')
-    wrap.className = 'msg recovery'
-    wrap.innerHTML =
-        '<div class="recover-card">' +
-        '<div class="recover-h"><span class="recover-dot"></span>上次执行中断</div>' +
-        `<div class="recover-b">${run.steps.length} 步已执行` +
-        `（${bad ? `<b class="bad">${bad} 步失败</b>` : '全部成功'}）` +
-        `，最后一步是 <code>${esc(stepLabel(last))}</code>${when ? ` · ${esc(when)}` : ''}。</div>` +
-        `<div class="recover-note">改动已经写进表格；当时「打算做什么」没有保存。` +
-        '接着做之前会先读一遍确认现状，不会照旧计划硬改。</div>' +
-        '<button class="btn primary recover-btn" type="button" data-act="resume">接着做</button>' +
-        '</div>'
-    chatEl.appendChild(wrap)
-}
-
-/** 把断点拼成一句给模型看的话。只取最后几步，前面用数量带过。 */
-function resumeBrief(run) {
-    const steps = run.steps.slice(-8)
-    const skipped = run.steps.length - steps.length
-    const lines = steps.map((s) =>
-        `${s.ok ? '✓' : '✗'} ${stepLabel(s)}${s.err ? `（${s.err.slice(0, 60)}）` : ''}`
-    )
-    return '（上一次执行在第 ' + run.steps.length + ' 步被中断。' +
-        (skipped > 0 ? `前面还有 ${skipped} 步，这里只列最后几步：` : '已执行的步骤：') +
-        lines.join('；') + '。\n' +
-        '表格里已经有这些改动。请先读一遍相关区域确认当前状态，再决定从哪里继续；' +
-        '已经成功的写入不要重复做。）'
+    renderRunRecoveryCard(chatEl, run)
 }
 
 /** 打脏标记并排一次保存。 */
@@ -594,7 +549,10 @@ function touchSession() {
     currentSession.doc = currentDocName() || currentSession.doc || ''
     sessionDirty = true
     clearTimeout(saveTimer)
-    saveTimer = setTimeout(() => { flushSave().catch(() => {}) }, SAVE_DEBOUNCE)
+    // 流式或长任务期间拉长落盘防抖（避免每 600ms 同步 stringify 整份会话与导出历史造成主线程掉帧），
+    // 收尾 / 关窗 / 切后台仍会立刻 flushSave()，不丢数据。
+    const delay = streaming ? SAVE_DEBOUNCE_STREAM : SAVE_DEBOUNCE
+    saveTimer = setTimeout(() => { flushSave().catch(() => {}) }, delay)
 }
 
 /**
@@ -603,14 +561,24 @@ function touchSession() {
  * 写入串成一条链：快速切换会话时可能出现多次保存，
  * 并发写同一文件会互相覆盖，链式执行能保证「后改的一定后写」。
  */
-function flushSave() {
+function cancelPendingSave() {
     clearTimeout(saveTimer)
     saveTimer = null
-    if (!currentSession || !sessionDirty) return saveChain
+    sessionDirty = false
+}
+
+function waitSaveChain() {
+    return saveChain
+}
+
+function flushSave(opt = {}) {
+    clearTimeout(saveTimer)
+    saveTimer = null
+    if (!currentSession || (!sessionDirty && !opt.force)) return saveChain
     if (!sessionsAvailable()) return saveChain
 
-    // 空会话不入库：否则每点一次「新会话」就多一条垃圾记录
-    if (isEmptySession(currentSession)) {
+    // 空会话不入库（除非显式强制落盘已持久化过的回退清空会话）
+    if (isEmptySession(currentSession) && !opt.allowEmpty) {
         sessionDirty = false
         return saveChain
     }
@@ -659,7 +627,7 @@ function applySessionIndex(list) {
 
 /** 更新会话条上的标题与计数。 */
 function updateSessionMeta() {
-    const sum = summarizeSessionMetrics(currentSession)
+    const sum = getSessionMetricsCached(currentSession)
     if (sessionTitleEl) {
         sessionTitleEl.textContent = currentSession?.title || '新会话'
         const tipLines = [`${currentSession?.title || '新会话'}`, '点击切换或管理会话']
@@ -682,78 +650,17 @@ function updateSessionMeta() {
     }
 }
 
-/* ---------------- 欢迎页 ----------------
- * 空会话就是这块面板的「落地页」：用户第一次打开它，看到的应该是
- * 「它能干什么」，而不是一句「你好，我可以帮你」。
- * 四个入口直接对应四类最常见的任务，点一下就发出去。
- */
-
-const BRAND_SVG = '<svg viewBox="0 0 24 24" width="22" height="22" fill="none">' +
-    '<rect x="3" y="4.5" width="18" height="15" rx="3" stroke="currentColor" stroke-width="1.7"/>' +
-    '<path d="M3 9.6h18M8.6 9.6v9.9M14.2 9.6v9.9" stroke="currentColor" stroke-width="1.1" opacity=".38"/>' +
-    '<path d="M5.6 13.1h1.4M11 15.7h3.4" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>' +
-    '</svg>'
-
-const QUICK_ACTIONS = [
-    {
-        icon: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none"><circle cx="10.5" cy="10.5" r="5.6" stroke="currentColor" stroke-width="1.7"/><path d="m15 15 4.2 4.2" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>',
-        title: '看看这张表',
-        desc: '读表头、认类型、标出可疑数据',
-        prompt: '先看一下当前这张表，说明每个表是干什么的、每列是什么，有没有明显问题'
-    },
-    {
-        icon: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none"><path d="M6 5.5h6M6 12h5M6 18.5h6" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><path d="M17.5 8.5 14 16" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>',
-        title: '写一个公式',
-        desc: '写入后立刻回读核对',
-        prompt: '帮我把公式写进去，写完核对一下结果'
-    },
-    {
-        icon: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none"><path d="M12 4.5v10m0 0-3.8-3.8M12 14.5l3.8-3.8" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/><path d="M5 19.5h14" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>',
-        title: '整列填充',
-        desc: '按行套用同一个写法',
-        prompt: '把 D 列按行填充成同一套公式，套到有数据的最后一行'
-    },
-    {
-        icon: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none"><rect x="3.5" y="4" width="7.5" height="6.5" rx="1.6" stroke="currentColor" stroke-width="1.6"/><rect x="13" y="13.5" width="7.5" height="6.5" rx="1.6" stroke="currentColor" stroke-width="1.6"/><path d="M11 7.2h3.2a2 2 0 0 1 2 2v4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>',
-        title: '汇总到新表',
-        desc: '分组统计，结果落到表里',
-        prompt: '按部门统计人数和合计，结果写到一张新表'
-    }
-]
-
 /** 欢迎页（空会话时显示，不写入会话记录）。 */
 function renderWelcome() {
     chatEl.innerHTML = ''
-    const wrap = document.createElement('div')
-    wrap.className = 'welcome'
-    /*
-     * 第一次打开面板的人，多半还没有 API Key。
-     * 不提示的话，他点第一个快捷入口，只会收到一条「请先在设置中填写 API Key」的错误 ——
-     * 面板看起来像坏了。这里直接把入口放在他手指边上。
-     */
-    const needsKey = !(config && config.llm && config.llm.apiKey)
-    const setupTip = needsKey
-        ? '<button class="setup-tip" type="button" data-act="settings">' +
-          '<span class="setup-tip-t">还没配置 API Key</span>' +
-          '<span class="setup-tip-d">点这里填服务商和密钥，填完就能直接提问</span>' +
-          '</button>'
-        : ''
-    const cards = QUICK_ACTIONS.map((a, i) =>
-        `<button class="qa" type="button" data-prompt="${escAttr(a.prompt)}" style="--i:${i}">` +
-        `<span class="qa-ico">${a.icon}</span>` +
-        `<span class="qa-t">${esc(a.title)}</span>` +
-        `<span class="qa-d">${esc(a.desc)}</span>` +
-        `<span class="qa-n">0${i + 1}</span>` +
-        '<span class="qa-go" aria-hidden="true">→</span>' +
-        '</button>').join('')
-    wrap.innerHTML =
-        `<div class="welcome-mark">${BRAND_SVG}</div>` +
-        '<h1>表格 Agent</h1>' +
-        '<p class="welcome-sub">先看清，再动手。读表、改表、核对数字，都在这一个对话框里完成。</p>' +
-        setupTip +
-        `<div class="qa-grid">${cards}</div>` +
-        '<p class="welcome-foot">选中单元格后再提问，会自动带上选区地址</p>'
+    const wrap = buildWelcomeElement({
+        inWord: isWordHost(),
+        needsKey: !(config && config.llm && config.llm.apiKey)
+    })
     chatEl.appendChild(wrap)
+    chatEl.scrollTop = 0
+    stickBottom = true
+    updateJump()
 }
 
 /**
@@ -796,6 +703,7 @@ function renderSession(session) {
  * @param {object} session
  */
 function applySession(session) {
+    cancelPendingSave()
     currentSession = session
     renderSession(session)
 
@@ -819,7 +727,7 @@ function applySession(session) {
 
     // 空的新会话还没有落盘，别把 activeId 指到一个不存在的 id 上
     if (!isEmptySession(session)) {
-        setActiveSession(session.id)
+        setActiveSession(session.id, isWordHost() ? 'word' : 'sheet')
             .then((out) => { if (out?.list) applySessionIndex(out.list) })
             .catch(() => { /* 服务没起时静默 */ })
     }
@@ -833,7 +741,7 @@ async function newSession(opt = {}) {
         return
     }
     await flushSave()
-    applySession(createSession({ doc: currentDocName() }))
+    applySession(createSession({ doc: currentDocName(), host: isWordHost() ? 'word' : 'sheet' }))
     if (!opt.silent) inputEl.focus()
 }
 
@@ -851,7 +759,7 @@ async function migrateLegacyChat() {
     if (!msgs.length) return
 
     const firstUser = msgs.find((m) => m.role === 'user')
-    const session = createSession({ doc: currentDocName() })
+    const session = createSession({ doc: currentDocName(), host: isWordHost() ? 'word' : 'sheet' })
     session.title = firstUser ? titleFromText(firstUser.html) : '旧对话（已迁移）'
     session.titleAuto = false
     session.messages = msgs
@@ -863,32 +771,30 @@ async function migrateLegacyChat() {
 
 /** 启动时装载会话：优先恢复上次打开的那条。 */
 async function initSessions() {
+    const host = isWordHost() ? 'word' : 'sheet'
     // 先画一个空会话，别让面板白屏等网络
-    applySession(createSession({ doc: currentDocName() }))
+    applySession(createSession({ doc: currentDocName(), host }))
 
     if (!sessionsAvailable()) return
 
     await migrateLegacyChat()
 
     try {
-        const idx = await fetchSessionList()
+        const idx = await fetchSessionList(host)
         applySessionIndex(idx)
+        // 用户手快、已经在临时会话里输入或正在执行：绝不覆盖当前会话
+        if (currentSession?.messages?.length || streaming) return
         const known = [...idx.sessions, ...idx.archived]
         const target = known.find((m) => m.id === idx.activeId) || idx.sessions[0]
         if (target) {
             const s = await fetchSession(target.id)
-            // 用户手快、已经在临时会话里输入了：别把他正在用的会话换掉
-            if (s && !currentSession?.messages?.length) {
+            if (s && !currentSession?.messages?.length && !streaming) {
                 applySession(s)
-                return
             }
         }
     } catch (err) {
         console.warn('[session] 读取列表失败：', err?.message || err)
     }
-
-    // 一条都没有：开一个新的，但先不落盘（用户真发消息才存）
-    applySession(createSession({ doc: currentDocName() }))
 }
 
 /* ---------------- 上下文占用显示 ---------------- */
@@ -900,13 +806,25 @@ async function initSessions() {
  * 这里把两项拆开显示，并把「本轮省了多少」写进 tooltip。
  * @param {object} usage ContextBudget.breakdown()
  */
-function updateUsage(usage, ctx) {
-    if (!usage) return
-    const pct = usage.usage * 100
-    // 顶栏空间紧，去掉空格
-    ctxEl.textContent = `${(usage.total / 1000).toFixed(1)}K/${(usage.limit / 1000).toFixed(0)}K`
-    ctxEl.classList.toggle('warn', pct > 80)
+let _lastUsage = null
+let _lastUsageCtx = null
+let _usageTitleDirty = true
+let _metricsCache = { key: '', value: null }
 
+function getSessionMetricsCached(session) {
+    const msgs = Array.isArray(session && session.messages) ? session.messages : []
+    const last = msgs.length ? msgs[msgs.length - 1] : null
+    const key = `${(session && session.id) || ''}|${msgs.length}|${(last && last.at) || ''}|${(last && last.metrics && last.metrics.calls) || 0}`
+    if (_metricsCache.key === key && _metricsCache.value) return _metricsCache.value
+    const value = summarizeSessionMetrics(session)
+    _metricsCache = { key, value }
+    return value
+}
+
+function buildUsageTitle() {
+    const usage = _lastUsage
+    const ctx = _lastUsageCtx
+    if (!usage) return '上下文占用（点击查看明细 / 手动压缩）'
     const wm = usage.watermark || Math.round((usage.limit || 0) * 0.8)
     const ct = usage.compactTarget || Math.round((usage.limit || 0) * 0.58)
     const scaleNote = usage.calibrated ? ` · 已校准 ×${Number(usage.scale || 1).toFixed(2)}` : ''
@@ -923,7 +841,7 @@ function updateUsage(usage, ctx) {
         if (ctx.reasoningModel) lines.push('这个模型会输出思考过程（和正文共用输出上限）')
         if (ctx.lastReasoningChars) lines.push(`上一轮思考 ${ctx.lastReasoningChars} 字符`)
     }
-    const sum = summarizeSessionMetrics(currentSession)
+    const sum = getSessionMetricsCached(currentSession)
     if (sum.calls > 0) {
         lines.push(
             `本会话累计（${sum.turns} 轮 / ${sum.calls} 次调用）：` +
@@ -932,8 +850,19 @@ function updateUsage(usage, ctx) {
         )
     }
     lines.push('点击查看详情与手动压缩')
-    ctxEl.title = lines.join('\n')
-    if (ctxMenuEl && !ctxMenuEl.hidden) renderCtxMenu()
+    return lines.join('\n')
+}
+
+function updateUsage(usage, ctx) {
+    if (!usage) return
+    _lastUsage = usage
+    if (ctx !== undefined) _lastUsageCtx = ctx
+    _usageTitleDirty = true
+    const pct = usage.usage * 100
+    // 顶栏空间紧，去掉空格；tooltip 改为悬停/聚焦时懒生成，避免流式期间反复遍历会话
+    ctxEl.textContent = `${(usage.total / 1000).toFixed(1)}K/${(usage.limit / 1000).toFixed(0)}K`
+    ctxEl.classList.toggle('warn', pct > 80)
+    if (ctxMenuEl && !ctxMenuEl.hidden) renderCtxMenu(usage)
 }
 
 /** 上报一次工具耗时（供服务端日志与 /admin 控制台查看）。 */
@@ -967,6 +896,7 @@ const timeline = createTimeline({
     touchSession,
     restoreHtml,
     attachMetricsBar,
+    attachFactCard,
     autoScroll,
     scheduleScroll,
     bindFollow,
@@ -999,11 +929,22 @@ function onAgentEvent(ev) {
     } else if (ev.type === 'round') {
         // 进度已在过程容器的实时标题行展示
 
+    } else if (ev.type === 'plan') {
+        const run = runOfSession()
+        if (run && Array.isArray(ev.steps) && ev.steps.length) {
+            setRunPlan(run, ev.steps)
+            syncLiveProgress()
+            touchSession()
+        }
+
     } else if (ev.type === 'usage') {
         updateUsage(ev.usage)
 
     } else if (ev.type === 'notice') {
         timeline.addNotice(ev.text)
+
+    } else if (ev.type === 'discard_stream') {
+        if (streaming) timeline.abortStream()
 
     } else if (ev.type === 'tool_start') {
         setStage(`正在执行 ${ev.name}…`)
@@ -1019,9 +960,12 @@ function onAgentEvent(ev) {
         const dur = ev.ms !== undefined && ev.ms !== null ? ev.ms : null
         timeline.endTool(ev.name, ev.args, ev.result, ev.id)
         timeline.endProcess(ev.name, ev.args, ev.result, dur, ev.id)
-        recordRunStep(ev.name, ev.args, ev.result)
         const r = ev.result || {}
-        if (!r.error && isMutatingCall(ev.name, ev.args)) {
+        const mutCheck = agent?.profile?.isMutatingCall || isMutatingCall
+        const isMut = !r.error && mutCheck(ev.name, ev.args)
+        turnToolCalls.push({ name: ev.name, args: ev.args || {}, result: r })
+        recordRunStep(ev.name, ev.args, r, isMut)
+        if (isMut) {
             turnWrites++
             turnWriteTools.add(ev.name)
             if (r.backup && r.backup.sheet) turnBackupSheet = r.backup.sheet
@@ -1037,7 +981,7 @@ function onAgentEvent(ev) {
             if (bad.length) {
                 reportError(`tool:batch#${bad[0].tool}`, bad[0].error, { step: bad[0].step, args: bad[0].args })
             }
-            const wrote = r.results.filter((x) => x.ok && isMutatingCall(x.tool, x.args))
+            const wrote = r.results.filter((x) => x.ok && mutCheck(x.tool, x.args))
             if (wrote.length) {
                 turnWrites += wrote.length
                 for (const w of wrote) {
@@ -1056,101 +1000,17 @@ function onAgentEvent(ev) {
     }
 }
 
-/* ---------------- 选区跟随 ----------------
- *
- * 用户天然会说「把这块改红」「这些加起来」，而 Agent 只看得到工作簿的结构摘要。
- * 没有选区信息时，它要么反问「哪一块」，要么猜错区域 —— 猜错比反问更糟。
- * 所以：选中单元格 → 输入框上方出现选区条 → 发送时把地址与前几行一起交过去。
- */
-
-/** 当前显示的选区摘要。 */
-let selShown = null
-/** 用户点过 × 的地址：只忽略这一块，换选区自动恢复跟随。 */
-let selMuted = ''
-
-/** 读一次当前选区（失败静默：面板不该因为取不到选区而报错）。 */
-function readSelection() {
-    try {
-        const s = sheetApi.selection()
-        return s && s.address ? s : null
-    } catch {
-        return null
-    }
-}
-
-/** 选区摘要文案：`Sheet1!A1:D20 · 20 行 × 4 列`。 */
-function describeSelection(s) {
-    const size = (s.rows > 1 || s.cols > 1) ? `${s.rows} 行 × ${s.cols} 列` : '单格'
-    const multi = s.areas > 1 ? ` · ${s.areas} 个区域` : ''
-    const big = s.cells > 20000 ? ' · 区域较大' : ''
-    return `${s.sheet ? `${s.sheet}!` : ''}${s.address} · ${size}${multi}${big}`
-}
-
-/**
- * 拖动选区时 SelectionChange 会连着触发几十次，合并成一次读。
- * 120ms 足够让人眼觉得「跟手」，又不会把 JSAPI 调用打成串。
- */
-let selDebounce = null
-function scheduleSelectionRefresh() {
-    if (selDebounce) return
-    selDebounce = setTimeout(() => {
-        selDebounce = null
-        refreshSelection()
-    }, 120)
-}
-
-/** 刷新选区条（只在真的变了才写 DOM）。 */
-function refreshSelection() {
-    const s = readSelection()
-
-    // 点了 × 就只忽略这一块；换一块选区自动恢复
-    if (selMuted && (!s || s.address !== selMuted)) selMuted = ''
-
-    const key = (x) => (x ? `${x.sheet}|${x.address}|${x.rows}|${x.cols}|${x.areas}` : '')
-    const prev = key(selShown)
-    selShown = s
-
-    if (!s || selMuted === s.address) {
-        if (!selChip.hidden) selChip.hidden = true
-        return
-    }
-    if (key(s) !== prev || selChip.hidden) {
-        selTextEl.textContent = describeSelection(s)
-        selChip.title = `${describeSelection(s)}\n发送时会把选区地址与前几行内容一并交给 Agent`
-        selChip.hidden = false
-    }
-}
-
-/**
- * 开始跟随选区。
- *
- * 事件负责「立刻」（拖动时马上变），轮询负责「一定」（个别版本事件不触发、
- * 且不支持的监听名往往静默失效）。两者都调幂等的 refreshSelection。
- * ⚠ 必须在面板初始化之后订阅：在 OnAddinLoad 里同步订阅会把 WPS 主线程卡死。
- * @returns {boolean} 是否成功挂上事件
- */
-function watchSelection() {
-    refreshSelection()
-    let bound = false
-    try {
-        const api = window.Application?.ApiEvent
-        if (api && typeof api.AddApiEventListener === 'function') {
-            api.AddApiEventListener('SelectionChange', () => {
-                // 执行期间工具自己会移动选区，别把「工具的操作」当成用户新选区
-                if (streaming) return
-                scheduleSelectionRefresh()
-            })
-            bound = true
-        }
-    } catch { bound = false }
-
-    setInterval(() => {
-        if (streaming) return
-        refreshSelection()
-    }, 2500)
-
-    return bound
-}
+/* ---------------- 选区跟随 ---------------- */
+const selTracker = createSelectionTracker({
+    isWordHost,
+    sheetApi,
+    wordApi,
+    selChip,
+    selTextEl,
+    isStreaming: () => streaming
+})
+const refreshSelection = () => selTracker.refreshSelection()
+const watchSelection = () => selTracker.watchSelection()
 
 /* ---------------- 发送 ---------------- */
 
@@ -1188,8 +1048,10 @@ async function send(prefill) {
      * （addEventListener('click', send) 会把 PointerEvent 当第一个参数），
      * 这里挡一道，免得把 "[object PointerEvent]" 当成一句话发出去。
      */
-    const text = String(typeof prefill === 'string' ? prefill : inputEl.value).trim()
-    if (!text) return
+    const rawText = String(typeof prefill === 'string' ? prefill : inputEl.value).trim()
+    if (!rawText) return
+    const expanded = expandSlashCommand(rawText, getTemplatesForHost(isWordHost() ? 'word' : 'sheet', config.customTemplates))
+    const text = expanded.prompt
     if (streaming) {
         nudge('上一条还在执行，先点「停止」或等它结束')
         return
@@ -1213,12 +1075,14 @@ async function send(prefill) {
      */
     let selSnapshot = null
     if (!selChip.hidden) {
-        try { selSnapshot = sheetApi.selectionSnapshot({ maxRows: 3 }) } catch { selSnapshot = null }
+        try {
+            selSnapshot = isWordHost() ? wordApi.selectionSnapshot() : sheetApi.selectionSnapshot({ maxRows: 3 })
+        } catch { selSnapshot = null }
     }
-    // 气泡里标一句，用户才知道这句话带上了哪块区域（title 里放完整地址，防截断）
+    // 气泡里标一句，用户才知道这句话带上了哪块区域（title 用 escAttr 防引号逃逸）
     const selLabel = selSnapshot ? describeSelection(selSnapshot) : ''
     const selNote = selLabel
-        ? `<div class="msg-sel" title="${esc(selLabel)}">▣ ${esc(selLabel)}</div>`
+        ? `<div class="msg-sel" title="${escAttr(selLabel)}">▣ ${esc(selLabel)}</div>`
         : ''
 
     /*
@@ -1229,7 +1093,21 @@ async function send(prefill) {
     const landing = chatEl.querySelector('.welcome')
     if (landing) landing.remove()
 
-    appendMsg('user', mdLite(text) + selNote)
+    const preAgentState = agent ? agent.exportState() : null
+    const userBubble = appendMsg('user', mdLite(text) + selNote)
+    if (userBubble && userBubble._entry) {
+        userBubble._entry.rewind = {
+            prompt: text,
+            checkpointId: '',
+            doc: currentDocName(),
+            agentState: preAgentState
+        }
+        currentUserEntry = userBubble._entry
+        pruneOldRewindStates(currentSession?.messages)
+        touchSession()
+    } else {
+        currentUserEntry = null
+    }
 
     // 第一条用户消息决定会话标题，列表里才认得出这是哪一次任务
     if (currentSession && currentSession.titleAuto) {
@@ -1256,6 +1134,8 @@ async function send(prefill) {
     turnWrites = 0
     turnBackupSheet = ''
     turnCheckpointId = ''
+    turnToolCalls = []
+    liveProgressEl = null
     turnWriteTools.clear()
     lastTurnBubble = null
     turnStartAt = Date.now()
@@ -1263,21 +1143,18 @@ async function send(prefill) {
     liveSpeedAt = 0
     liveSpeedText = ''
     liveTurnMetrics = null
-    setStage('正在读取表格上下文…', false)
-    /*
-     * 新一轮任务：断点从零重算。
-     * 放在发请求之前 —— 这样即使第一次工具调用就崩，run 也已经存在，
-     * 用户至少能看到「0 步，任务刚开始就断了」。
-     */
+    setStage(isWordHost() ? '正在读取文档上下文…' : '正在读取表格上下文…', false)
     if (currentSession) {
-        currentSession.run = { at: new Date().toISOString(), steps: [], done: false }
+        currentSession.run = createRunState(text, isWordHost() ? 'word' : 'sheet')
     }
     // 恢复卡已经被这次发送消费掉，别留着重复点
     for (const old of chatEl.querySelectorAll('.msg.recovery')) old.remove()
-    streaming = streamChk.checked
+    // streaming 作为全链路「本轮正在执行」互斥锁，必须恒为 true（与是否勾选流式输出 useStream 解耦）
+    const useStream = streamChk.checked
+    streaming = true
     timeline.resetTurn()
     let bubble = null
-    if (!streaming) bubble = appendMsg('assistant', '<span style="color:#8a919f">思考中…</span>')
+    if (!useStream) bubble = appendMsg('assistant', '<span style="color:#8a919f">思考中…</span>')
 
     const finalizeTurnCheckpoint = () => {
         if (turnCheckpointId && turnWrites > 0) {
@@ -1292,7 +1169,7 @@ async function send(prefill) {
 
     try {
         const res = await agent.send(text, {
-            stream: streaming,
+            stream: useStream,
             mode,
             signal: abortCtrl.signal,
             selection: selSnapshot
@@ -1300,7 +1177,7 @@ async function send(prefill) {
         if (timeline.hasThinkBlock()) timeline.endThinking()
         timeline.settleStream()
         let fallbackBubble = null
-        if (streaming) {
+        if (useStream) {
             if (!timeline.isTextRendered()) {
                 if (res && res.reply) {
                     timeline.markTextRendered()
@@ -1314,6 +1191,16 @@ async function send(prefill) {
             syncSaved(bubble, bubble.innerHTML)
         }
         const targetBubble = lastTurnBubble || fallbackBubble || bubble
+        const factSummary = res?.factSummary || (turnToolCalls.length
+            ? buildTurnFactSummary(turnToolCalls, {
+                host: isWordHost() ? 'word' : 'sheet',
+                isMutatingCall: agent?.profile?.isMutatingCall || isMutatingCall,
+                finalReply: res?.reply || ''
+            })
+            : null)
+        if (factSummary && targetBubble) {
+            attachFactCard(targetBubble, factSummary, touchSession)
+        }
         if (res && res.metrics && res.metrics.calls > 0 && targetBubble) {
             attachMetricsBar(targetBubble, res.metrics, touchSession)
         }
@@ -1323,13 +1210,22 @@ async function send(prefill) {
         if (turnWrites > 0 && targetBubble) {
             attachUndoPill(targetBubble, turnWrites, turnBackupSheet, turnCheckpointId)
         }
+        if (currentSession?.run) {
+            const sr = res?.stopReason || 'completed'
+            finalizeRun(currentSession.run, sr === 'completed' ? 'completed' : sr, sr === 'completed' ? '' : sr)
+            syncLiveProgress()
+            touchSession()
+            if (sr === 'max_rounds' || sr === 'breaker') {
+                renderRunRecovery(currentSession.run)
+            }
+        }
     } catch (err) {
         const msg = String(err?.message || err)
         const aborted = !!abortCtrl?.signal.aborted || /abort|已停止/i.test(msg)
 
-        if (streaming) timeline.abortStream()
+        if (useStream) timeline.abortStream()
         if (aborted) {
-            // 用户主动停止，不是错误；若停止前已经发生写入，照常附上回退条
+            // 用户主动停止，不是错误；若停止前已经发生写入，照常附上回退条与事实卡
             let stoppedBubble = bubble
             if (bubble) {
                 bubble.innerHTML = '<span style="color:#8a919f">已停止</span>'
@@ -1337,29 +1233,69 @@ async function send(prefill) {
             } else {
                 stoppedBubble = appendMsg('assistant', '<span style="color:#8a919f">已停止</span>')
             }
+            if (turnToolCalls.length && stoppedBubble) {
+                const abortedFact = buildTurnFactSummary(turnToolCalls, {
+                    host: isWordHost() ? 'word' : 'sheet',
+                    isMutatingCall: agent?.profile?.isMutatingCall || isMutatingCall,
+                    finalReply: ''
+                })
+                attachFactCard(stoppedBubble, abortedFact, touchSession)
+            }
             finalizeTurnCheckpoint()
             if (turnWrites > 0 && stoppedBubble) {
                 attachUndoPill(stoppedBubble, turnWrites, turnBackupSheet, turnCheckpointId)
             }
+            if (currentSession?.run) {
+                finalizeRun(currentSession.run, 'aborted', '用户主动停止')
+                syncLiveProgress()
+                touchSession()
+                renderRunRecovery(currentSession.run)
+            }
         } else {
+            // 非流式出错时清掉占位的「思考中…」气泡及历史记录，防止残留僵尸消息
+            if (!useStream && bubble) {
+                const msgWrap = bubble.closest?.('.msg')
+                if (msgWrap) msgWrap.remove()
+                else bubble.remove()
+                if (currentSession && Array.isArray(currentSession.messages)) {
+                    const lastIdx = currentSession.messages.length - 1
+                    if (lastIdx >= 0 && currentSession.messages[lastIdx]?.role === 'assistant' &&
+                        String(currentSession.messages[lastIdx].html || '').includes('思考中…')) {
+                        currentSession.messages.splice(lastIdx, 1)
+                    }
+                }
+            }
             finalizeTurnCheckpoint()
             appendMsg('error', buildErrorCardHtml(msg, text))
+            if (currentSession?.run) {
+                finalizeRun(currentSession.run, 'error', msg)
+                syncLiveProgress()
+                touchSession()
+                renderRunRecovery(currentSession.run)
+            }
             reportError('agent.send', msg, {
                 model: config.llm.model,
-                stream: streaming,
+                stream: useStream,
                 detail: String(err?.stack || '').slice(0, 600)
             })
         }
     } finally {
         setStage('')
         timeline.finishTurn()
-        sealRun()
+        if (currentSession?.run && currentSession.run.status === 'running') {
+            finalizeRun(currentSession.run, 'aborted', '执行中断')
+            touchSession()
+        }
+        liveProgressEl = null
+        currentUserEntry = null
         streaming = false
         appEl?.classList.remove('busy')
         abortCtrl = null
         stopBtn.hidden = true
         sendBtn.disabled = false
         inputEl.focus()
+        // 任务完成后补刷新一次文档状态（流式期间已暂停后台轮询以防阻塞 WPS 单线程 COM）
+        refreshDocInfo()
         // 一轮任务结束后落盘：此时 agent 的 history / recap 才是完整的
         flushSave().catch(() => {})
     }
@@ -1374,10 +1310,15 @@ function applyMode(nextMode, { persist = false, silent = false } = {}) {
     if (btnModeAgent) btnModeAgent.classList.toggle('active', mode === 'agent')
     if (btnModeChat) btnModeChat.classList.toggle('active', mode === 'chat')
     if (modeSegEl) modeSegEl.dataset.mode = mode
+    const inWord = isWordHost()
+    if (brandNameEl) brandNameEl.textContent = inWord ? '文档 Agent' : '表格 Agent'
+    try { document.title = inWord ? '文档 Agent' : '表格 Agent' } catch { /* ignore */ }
     if (inputEl) {
         inputEl.placeholder = mode === 'chat'
-            ? '只读问答模式：提问、核对公式或分析数据（不修改表格）…'
-            : '说说要在表里做什么…'
+            ? (inWord
+                ? '只读问答模式：审阅文档、提取要点或检查格式（不修改文档）…'
+                : '只读问答模式：提问、核对公式或分析数据（不修改表格）…')
+            : (inWord ? '说说要在文档里做什么…' : '说说要在表里做什么…')
     }
     if (agent) {
         agent.setMode(mode)
@@ -1391,20 +1332,37 @@ function applyMode(nextMode, { persist = false, silent = false } = {}) {
     }
     if (!silent) {
         toast(mode === 'chat'
-            ? '已切换到 Chat 只读模式（仅分析与问答，禁止改表）'
-            : '已切换到 Agent 编辑模式（修改前会自动存档）')
+            ? (inWord
+                ? '已切换到 Chat 只读模式（仅审阅与分析，禁止改文档）'
+                : '已切换到 Chat 只读模式（仅分析与问答，禁止改表）')
+            : (inWord
+                ? '已切换到 Agent 编辑模式（修改前会自动存档）'
+                : '已切换到 Agent 编辑模式（修改前会自动存档）'))
     }
 }
 
-/** 顶栏显示当前模型。 */
+/** 顶栏显示当前模型与思考强度标记。 */
+const EFFORT_SHORT = { off: '关', low: '低', medium: '中', high: '高' }
+const EFFORT_LABEL = { auto: '自动', off: '关闭', low: '低', medium: '中', high: '高' }
 function updateModelTag() {
     if (!modelTagEl) return
     const m = config.llm.model || '未配置'
-    modelTagEl.textContent = m
-    modelTagEl.title = `${m}\n${config.llm.baseUrl || '未设置 Base URL'}\n点击快速切换模型`
+    const eff = String(config.llm.reasoningEffort || 'auto').toLowerCase()
+    const tag = EFFORT_SHORT[eff] ? `${m} · ${EFFORT_SHORT[eff]}` : m
+    modelTagEl.textContent = tag
+    modelTagEl.title = `${m}\n思考强度：${EFFORT_LABEL[eff] || '自动'}\n${config.llm.baseUrl || '未设置 Base URL'}\n点击快速切换模型或思考强度`
 }
 
 let pendingConfirmResolve = null
+
+function closeConfirmModal() {
+    if (confirmModal) confirmModal.hidden = true
+    if (btnConfirmAlt) {
+        btnConfirmAlt.hidden = true
+        btnConfirmAlt.textContent = ''
+    }
+    if (btnConfirmAllow) btnConfirmAllow.textContent = '确认执行'
+}
 
 /** 高危操作前弹窗二次确认（返回 true 允许执行，false 取消）。 */
 function requestActionConfirm({ name, args, reason }) {
@@ -1421,14 +1379,143 @@ function requestActionConfirm({ name, args, reason }) {
         confirmDetailEl.textContent = preview ? `${name}\n${preview}` : name
         confirmDetailEl.hidden = false
     }
+    if (btnConfirmAlt) {
+        btnConfirmAlt.hidden = true
+        btnConfirmAlt.textContent = ''
+    }
+    if (btnConfirmAllow) btnConfirmAllow.textContent = '确认执行'
     confirmModal.hidden = false
     return new Promise((resolve) => {
         pendingConfirmResolve = (ok) => {
             pendingConfirmResolve = null
-            confirmModal.hidden = true
-            resolve(!!ok)
+            closeConfirmModal()
+            resolve(ok === true || ok === 'allow')
         }
     })
+}
+
+/** 回退确认弹窗（支持主按钮「撤销对话与文件」与可选次按钮「仅撤销对话」）。 */
+function requestRewindConfirm({ title, desc, detail, allowText, altText }) {
+    if (!confirmModal) return Promise.resolve('allow')
+    if (pendingConfirmResolve) pendingConfirmResolve('deny')
+
+    if (confirmTitleEl) confirmTitleEl.textContent = title
+    if (confirmDescEl) confirmDescEl.textContent = desc
+    if (confirmDetailEl) {
+        confirmDetailEl.textContent = detail || ''
+        confirmDetailEl.hidden = !detail
+    }
+    if (btnConfirmAllow) btnConfirmAllow.textContent = allowText || '确认'
+    if (btnConfirmAlt) {
+        if (altText) {
+            btnConfirmAlt.textContent = altText
+            btnConfirmAlt.hidden = false
+        } else {
+            btnConfirmAlt.hidden = true
+            btnConfirmAlt.textContent = ''
+        }
+    }
+    confirmModal.hidden = false
+    return new Promise((resolve) => {
+        pendingConfirmResolve = (choice) => {
+            pendingConfirmResolve = null
+            closeConfirmModal()
+            if (choice === true || choice === 'allow') resolve('allow')
+            else if (choice === 'alt') resolve('alt')
+            else resolve('deny')
+        }
+    })
+}
+
+/** 撤销对话与文件到指定用户消息之前。 */
+async function rewindToEntry(entry) {
+    if (streaming) {
+        nudge('正在执行任务，请先点「停止」再撤销')
+        return
+    }
+    if (!currentSession || !Array.isArray(currentSession.messages)) return
+    const idx = currentSession.messages.indexOf(entry)
+    if (idx < 0) {
+        toast('找不到该条消息位置，无法撤销')
+        return
+    }
+    const plan = resolveRewindPlan(currentSession.messages, idx)
+    if (!plan) return
+
+    const noun = isWordHost() ? '文档' : '表格'
+    const preview = String(plan.prompt || '').replace(/\s+/g, ' ').slice(0, 120)
+    const choice = await requestRewindConfirm(
+        plan.hasFileChange
+            ? {
+                title: '撤销到此处？',
+                desc: `将撤回从这条消息起的 ${plan.droppedTurns} 轮对话，并把当前${noun}回退到该轮修改前的存档（回退前仍会自动保存「回滚前保护」快照）。原提问会放回输入框，方便修改重发。`,
+                detail: `提问预览：${preview}\n将回退存档：${plan.checkpointId}${plan.exactAgentState ? '' : '\n（旧会话未记录精确上下文，将按剩余消息重建）'}`,
+                allowText: '撤销对话与文件',
+                altText: '仅撤销对话'
+            }
+            : {
+                title: '撤销到此处？',
+                desc: `从这条消息起的 ${plan.droppedTurns} 轮对话未修改${noun}，将回退对话与上下文，并将原提问放回输入框。`,
+                detail: `提问预览：${preview}`,
+                allowText: '撤销对话',
+                altText: ''
+            }
+    )
+    const targetSession = currentSession
+    if (choice === 'deny') return
+    if (streaming || currentSession !== targetSession) {
+        toast('会话或执行状态已变更，已取消本次撤销')
+        return
+    }
+    const curIdx = currentSession.messages.indexOf(entry)
+    if (curIdx < 0) {
+        toast('该条消息已不存在，无法撤销')
+        return
+    }
+
+    const shouldRestoreFile = choice === 'allow' && plan.hasFileChange
+    if (shouldRestoreFile) {
+        if (!archiveCtrl) {
+            toast('存档中心尚未就绪，未能回退文件')
+            return
+        }
+        try {
+            const restored = await archiveCtrl.restoreById(plan.checkpointId, { restoreMode: 'full' })
+            if (!restored) {
+                toast('文件回退未执行（可能正在忙碌或执行中），已保留原对话')
+                return
+            }
+        } catch {
+            // 文件回退失败时不截断对话，避免对话与文件状态分裂
+            return
+        }
+        if (streaming || currentSession !== targetSession) {
+            toast('文件已回退，但当前会话已切换，未截断新会话')
+            return
+        }
+    }
+
+    const finalIdx = currentSession.messages.indexOf(entry)
+    if (finalIdx < 0) return
+    currentSession.messages.splice(finalIdx)
+    currentSession.run = null
+    if (agent) {
+        agent.reset()
+        agent.importState(plan.agentState)
+        updateUsage(agent.usage())
+    }
+    renderSession(currentSession)
+    updateSessionMeta()
+    refreshDocInfo()
+    touchSession()
+    await flushSave({ allowEmpty: true, force: true }).catch(() => {})
+
+    if (inputEl && plan.prompt) {
+        inputEl.value = plan.prompt
+        autoGrow()
+        inputEl.focus()
+    }
+    toast(shouldRestoreFile ? '已撤销到该轮之前（对话与文件已同步回退）' : '已撤销到该轮之前（仅回退对话）')
 }
 
 function closeModelMenu() {
@@ -1440,9 +1527,11 @@ function closeCtxMenu() {
 }
 
 let compacting = false
-function renderCtxMenu() {
+let _ctxStatVals = null
+let _ctxLastSummary = null
+function renderCtxMenu(precomputedUsage) {
     if (!ctxMenuEl || !agent) return
-    const usage = agent.usage()
+    const usage = precomputedUsage || agent.usage()
     if (!usage) return
     const pct = Math.min(100, Math.max(0, (usage.usage || 0) * 100))
     if (ctxBarFill) {
@@ -1454,7 +1543,7 @@ function renderCtxMenu() {
         if (usage.calibrated) ctxScaleBadge.textContent = `校准 ×${Number(usage.scale || 1).toFixed(2)}`
     }
     if (ctxStatsEl) {
-        const sum = summarizeSessionMetrics(currentSession)
+        const sum = getSessionMetricsCached(currentSession)
         const cacheStr = sum.calls > 0 ? `${sum.cachePct}% (${fmtTok(sum.cachedTokens)})` : '—'
         const items = [
             ['总占用', `${fmtTok(usage.total)} / ${fmtTok(usage.limit)} (${pct.toFixed(0)}%)`],
@@ -1464,14 +1553,24 @@ function renderCtxMenu() {
             ['活跃技能 / 压缩', `${agent.skills?.length || 0}/3 · ${agent._compactions || 0} 次`],
             ['累计缓存命中', cacheStr]
         ]
-        ctxStatsEl.innerHTML = items.map(([k, v]) =>
-            `<div class="ctx-stat-item"><span class="ctx-stat-label">${esc(k)}</span><span class="ctx-stat-val">${esc(v)}</span></div>`
-        ).join('')
+        if (!_ctxStatVals || _ctxStatVals.length !== items.length || !ctxStatsEl.firstElementChild) {
+            ctxStatsEl.innerHTML = items.map(([k, v]) =>
+                `<div class="ctx-stat-item"><span class="ctx-stat-label">${esc(k)}</span><span class="ctx-stat-val">${esc(v)}</span></div>`
+            ).join('')
+            _ctxStatVals = Array.from(ctxStatsEl.querySelectorAll('.ctx-stat-val'))
+        } else {
+            for (let i = 0; i < items.length; i++) {
+                if (_ctxStatVals[i].textContent !== items[i][1]) _ctxStatVals[i].textContent = items[i][1]
+            }
+        }
     }
     const mem = String(agent.memorySummary || '').trim()
     if (ctxSummaryBox && ctxSummaryText) {
         ctxSummaryBox.hidden = !mem
-        ctxSummaryText.textContent = mem
+        if (mem !== _ctxLastSummary) {
+            _ctxLastSummary = mem
+            ctxSummaryText.textContent = mem
+        }
     }
     if (btnCompactCtx) btnCompactCtx.disabled = streaming || compacting
     if (btnCompactRule) btnCompactRule.disabled = streaming || compacting
@@ -1494,7 +1593,8 @@ async function runManualCompact(useLLM) {
             toast(res.reason || '当前上下文已很精简')
         } else {
             updateUsage(res.after)
-            scheduleSave()
+            touchSession()
+            flushSave().catch(() => {})
             const kind = res.usedLLM ? 'AI 摘要' : '规则裁剪'
             toast(`已压缩（${kind}）：释放 ${(res.savedTokens / 1000).toFixed(1)}K token`)
         }
@@ -1511,6 +1611,12 @@ async function runManualCompact(useLLM) {
 function renderModelMenu() {
     if (!modelMenuEl) return
     if (quickModelInput) quickModelInput.value = config.llm.model || ''
+    const curEff = String(config.llm.reasoningEffort || 'auto').toLowerCase()
+    if (quickThinkSeg) {
+        for (const btn of quickThinkSeg.querySelectorAll('[data-think-effort]')) {
+            btn.classList.toggle('active', btn.getAttribute('data-think-effort') === curEff)
+        }
+    }
 
     const recents = Array.isArray(config.recentModels) ? config.recentModels : []
     if (quickRecentSec && quickRecentList) {
@@ -1549,6 +1655,11 @@ function applyQuickModel(patchLlm) {
     }
     const next = updateConfig({ llm: patchLlm })
     applyConfig(next)
+    if (patchLlm && patchLlm.reasoningEffort !== undefined && !patchLlm.model && !patchLlm.baseUrl) {
+        renderModelMenu()
+        toast(`思考强度已切换为：${EFFORT_LABEL[next.llm.reasoningEffort] || '自动'}`)
+        return
+    }
     closeModelMenu()
     toast(`已切换模型为 ${next.llm.model}`)
 }
@@ -1582,16 +1693,21 @@ function createBridge() {
     }
     if (isMockHost()) {
         if (linkStateEl) {
-            linkStateEl.textContent = '演示模式'
+            linkStateEl.textContent = isWordHost() ? 'Word 演示' : '演示模式'
             linkStateEl.className = 'link-state ok'
-            linkStateEl.title = '浏览器 Mock 演示模式：已挂载内存工作簿，可完整预览选区、读写与边界状态'
+            linkStateEl.title = isWordHost()
+                ? '浏览器 Mock Word 演示模式：已挂载内存文档，可完整预览大纲、选区与排版/存档流程'
+                : '浏览器 Mock 演示模式：已挂载内存工作簿，可完整预览选区、读写与边界状态'
         }
         return null
     }
+    const inWord = isWordHost()
     const b = new BridgeClient({
         // url 留空表示自动同源，由 BridgeClient 自行解析地址
         url: config.api.url || undefined,
         token: config.api.token,
+        appType: inWord ? 'wps' : 'et',
+        wordApi: inWord ? wordApi : null,
         onStatusChange: ({ connected }) => {
             updateLinkState(connected)
             try {
@@ -1599,7 +1715,8 @@ function createBridge() {
             } catch { /* ignore */ }
         }
     })
-    b.registerSheetOps()
+    if (inWord) b.registerWordOps(wordApi)
+    else b.registerSheetOps()
     b.connect()
     return b
 }
@@ -1613,6 +1730,7 @@ function applyConfig(next) {
     if (agent) {
         agent.setConfig({
             ...config.llm,
+            proxyToken: config.api.token || '',
             maxRounds: config.maxRounds,
             confirmDestructive: !!config.confirmDestructive
         })
@@ -1645,83 +1763,78 @@ function updateLinkState(connected) {
     linkStateEl.title = connected
         ? '已连接到本地 API 服务，外部程序可调用接口操作本表格'
         : '未连接到本地服务。请确认已运行 npm run server；外部 API 调用也会失败'
+    if (connected) {
+        const base = serviceBase()
+        if (base) {
+            fetch(`${base}/health`, { cache: 'no-store' })
+                .then((r) => (r.ok ? r.json() : null))
+                .then((d) => {
+                    const h = d && (d.result || d)
+                    if (!h || !linkStateEl || !bridgeStatus) return
+                    const et = Number(h.etConnected) || 0
+                    const wps = Number(h.wpsConnected) || 0
+                    const both = et > 0 && wps > 0 ? ' · 双宿主协同就绪' : ''
+                    linkStateEl.title = `已连接到本地服务（表格 ET: ${et} · 文字 WPS: ${wps}${both}）`
+                })
+                .catch(() => { /* ignore */ })
+        }
+    }
 }
 
 /* ---------------- 文档状态 ---------------- */
 
 /** 根据当前宿主与工作簿状态刷新顶部上下文横幅。 */
 function updateStatusBanner(info) {
-    if (!statusBannerEl) return
-    if (isMockHost()) {
-        const mock = window.__wpsMock
-        const ro = !!(mock && mock.readOnly)
-        const noDoc = !info || !info.open
-        statusBannerEl.className = `status-banner ${ro || noDoc ? 'warn' : 'mock'}`
-        statusBannerEl.innerHTML =
-            '<div class="banner-main"><span class="banner-dot"></span>' +
-            `<span>${noDoc ? '演示模式 · 无文档' : (ro ? '演示模式 · 当前只读（写入将被拦截）' : '演示模式 · 内存工作簿')}</span></div>` +
-            '<div class="banner-actions">' +
-            `<button class="banner-btn${ro ? ' active' : ''}" type="button" data-mock="readonly">${ro ? '取消只读' : '模拟只读'}</button>` +
-            '<button class="banner-btn" type="button" data-mock="sel">切换选区</button>' +
-            `<button class="banner-btn${noDoc ? ' active' : ''}" type="button" data-mock="open">${noDoc ? '打开表' : '模拟无表'}</button>` +
-            '</div>'
-        statusBannerEl.hidden = false
-        return
-    }
-    if (!window.Application) {
-        statusBannerEl.className = 'status-banner info'
-        statusBannerEl.innerHTML =
-            '<div class="banner-main"><span class="banner-dot"></span>' +
-            '<span>浏览器预览模式（未连接 WPS 客户端）</span></div>' +
-            '<div class="banner-actions">' +
-            '<button class="banner-btn active" type="button" data-mock="enable">启用演示工作簿</button>' +
-            '</div>'
-        statusBannerEl.hidden = false
-        return
-    }
-    if (!info || !info.open) {
-        statusBannerEl.className = 'status-banner warn'
-        statusBannerEl.innerHTML =
-            '<div class="banner-main"><span class="banner-dot"></span>' +
-            '<span>当前未打开表格文档，请先在 WPS 中新建或打开工作簿。</span></div>'
-        statusBannerEl.hidden = false
-        return
-    }
-    if (info.readOnly || info.sheetProtected) {
-        statusBannerEl.className = 'status-banner warn'
-        statusBannerEl.innerHTML =
-            '<div class="banner-main"><span class="banner-dot"></span>' +
-            `<span>${info.readOnly ? '当前工作簿为只读状态' : '当前工作表受保护'}，仅支持读取与分析，无法写入修改。</span></div>`
-        statusBannerEl.hidden = false
-        return
-    }
-    statusBannerEl.hidden = true
-    statusBannerEl.innerHTML = ''
+    renderStatusBanner(statusBannerEl, info, { isWordHost, isMockHost })
 }
 
 /** 刷新顶栏的文档信息。 */
+let _lastDocPollMs = 0
+let _skipNextDocPoll = false
 function refreshDocInfo() {
     let info = { open: false }
+    const inWord = isWordHost()
+    const t0 = Date.now()
     try {
-        info = sheetApi.workbookInfo()
-        if (info.open) {
-            const roTag = info.readOnly ? '（只读）' : (info.sheetProtected ? '（受保护）' : '')
-            docNameEl.textContent = (info.name || '未命名') + roTag
-            docDotEl.className = (info.readOnly || info.sheetProtected) ? 'dot warn' : 'dot ok'
-            docDotEl.title = `${info.sheetCount} 个工作表：${info.sheets.join(', ')}${roTag}`
+        if (inWord) {
+            // 顶栏/轮询统一走 O(1) fast 模式，绝不在打开 50 页大文档时全量扫描段落/书签/超链接阻塞 WPS
+            info = wordApi.docInfo({ fast: true })
+            if (info.open) {
+                const roTag = info.readOnly ? '（只读）' : ''
+                docNameEl.textContent = (info.name || '未命名文档') + roTag
+                docDotEl.className = info.readOnly ? 'dot warn' : 'dot ok'
+                docDotEl.title = `${info.paragraphs} 段 · 约 ${info.words} 字 · ${info.tables} 个表格${roTag}`
+            } else {
+                docNameEl.textContent = '未打开文档'
+                docDotEl.className = 'dot off'
+            }
         } else {
-            docNameEl.textContent = '未打开文档'
-            docDotEl.className = 'dot off'
+            info = sheetApi.workbookInfo()
+            if (info.open) {
+                const roTag = info.readOnly ? '（只读）' : (info.sheetProtected ? '（受保护）' : '')
+                docNameEl.textContent = (info.name || '未命名') + roTag
+                docDotEl.className = (info.readOnly || info.sheetProtected) ? 'dot warn' : 'dot ok'
+                docDotEl.title = `${info.sheetCount} 个工作表：${info.sheets.join(', ')}${roTag}`
+            } else {
+                docNameEl.textContent = '未打开文档'
+                docDotEl.className = 'dot off'
+            }
         }
     } catch {
         docNameEl.textContent = '未打开文档'
         docDotEl.className = 'dot off'
     }
+    _lastDocPollMs = Date.now() - t0
+    if (_lastDocPollMs > 500) _skipNextDocPoll = true
     updateStatusBanner(info)
     const docKey = info?.open ? (info.name || '未命名') : ''
+    _cachedDocName = info?.open ? (info.name || '') : ''
     if (docKey !== lastDocBadgeKey) {
         lastDocBadgeKey = docKey
         archiveCtrl?.refreshBadge()
+        if (bridge && typeof bridge.sendHello === 'function') {
+            try { bridge.sendHello() } catch { /* ignore */ }
+        }
     }
 }
 
@@ -1733,9 +1846,11 @@ async function init() {
      * 方便在 macOS/Linux (arm64) 笔记本上直接验收文档栏、选区跟随与只读态。
      */
     try {
-        if (!window.Application && typeof location !== 'undefined' &&
-            new URLSearchParams(location.search).get('mock') === '1') {
-            installMockApplication()
+        if (!window.Application && typeof location !== 'undefined') {
+            const q = new URLSearchParams(location.search)
+            const m = (q.get('mock') || '').toLowerCase()
+            if (m === 'word' || m === 'wps') installMockWordApplication()
+            else if (m === '1' || m === 'sheet' || m === 'et') installMockApplication()
         }
     } catch { /* ignore */ }
 
@@ -1764,19 +1879,36 @@ async function init() {
         applySessionIndex,
         applySession,
         flushSave,
+        cancelPendingSave,
+        waitSaveChain,
         newSession,
         currentDocName,
+        currentHost: () => (isWordHost() ? 'word' : 'sheet'),
         isStreaming: () => streaming,
         updateSessionMeta
     })
     archiveCtrl = createArchiveModal({
         $,
         sheetApi,
+        wordApi,
+        isWordMode: isWordHost,
         currentDocName,
         isStreaming: () => streaming,
         refreshDocInfo,
         toast,
         reportError
+    })
+
+    const slashCtrl = createSlashMenu({
+        $,
+        inputEl,
+        isWordHost,
+        getConfig: () => config,
+        onSaveCustomTemplates: (list) => {
+            applyConfig(updateConfig({ customTemplates: list }))
+        },
+        autoGrow,
+        toast
     })
 
     // 先从服务端取持久化配置（重开 WPS 也不用重填），失败回落本地缓存
@@ -1786,39 +1918,73 @@ async function init() {
     applyTheme(config.theme)
     mode = config.mode === 'chat' ? 'chat' : 'agent'
 
-    agent = new SheetAgent({
-        sheetApi,
-        config: {
-            ...config.llm,
+    const makeAgentInstance = () => {
+        const common = {
+            config: {
+                ...config.llm,
+                proxyToken: config.api.token || '',
+                maxRounds: config.maxRounds,
+                confirmDestructive: !!config.confirmDestructive
+            },
+            mode,
             maxRounds: config.maxRounds,
-            confirmDestructive: !!config.confirmDestructive
-        },
-        mode,
-        maxRounds: config.maxRounds,
-        limit: config.contextLimit,
-        onEvent: onAgentEvent,
-        onConfirmAction: requestActionConfirm,
-        onBeforeWrite: async ({ prompt, args }) => {
-            const brief = String(prompt || '').replace(/\s+/g, ' ').trim().slice(0, 26)
-            let targetRange = null
-            if (args && typeof args === 'object') {
-                const rawAddr = args.address || args.to || args.from || ''
-                if (typeof rawAddr === 'string' && rawAddr.trim()) {
-                    targetRange = rawAddr.trim()
+            limit: config.contextLimit,
+            getServiceBase: () => serviceBase(),
+            getToken: () => config?.api?.token || '',
+            onEvent: onAgentEvent,
+            onConfirmAction: requestActionConfirm,
+            onBeforeWrite: async ({ prompt, args }) => {
+                const brief = String(prompt || '').replace(/\s+/g, ' ').trim().slice(0, 26)
+                if (isWordHost()) {
+                    const snap = wordApi.captureDocCheckpoint({
+                        label: brief ? `AI 修改前：${brief}` : 'AI 修改前自动存档',
+                        source: 'auto',
+                        prompt,
+                        sessionId: currentSession?.id || ''
+                    })
+                    const saved = await saveCheckpoint(snap)
+                    turnCheckpointId = saved?.checkpoint?.id || snap.id
+                    if (currentUserEntry && currentUserEntry.rewind && !currentUserEntry.rewind.checkpointId) {
+                        currentUserEntry.rewind.checkpointId = turnCheckpointId
+                        touchSession()
+                    }
+                    archiveCtrl?.refreshBadge()
+                    return
                 }
+                let targetRange = null
+                if (args && typeof args === 'object') {
+                    const rawAddr = args.address || args.to || args.from || ''
+                    if (typeof rawAddr === 'string' && rawAddr.trim()) {
+                        targetRange = rawAddr.trim()
+                    }
+                }
+                const targetBook = (args && typeof args.book === 'string' && args.book.trim())
+                    ? args.book.trim()
+                    : undefined
+                const snap = sheetApi.captureWorkbookCheckpoint({
+                    ...(targetBook ? { book: targetBook } : {}),
+                    label: brief ? `AI 修改前：${brief}` : 'AI 修改前自动存档',
+                    source: 'auto',
+                    prompt,
+                    sessionId: currentSession?.id || '',
+                    targetRange
+                })
+                const saved = await saveCheckpoint(snap)
+                turnCheckpointId = saved?.checkpoint?.id || snap.id
+                if (currentUserEntry && currentUserEntry.rewind && !currentUserEntry.rewind.checkpointId) {
+                    currentUserEntry.rewind.checkpointId = turnCheckpointId
+                    touchSession()
+                }
+                archiveCtrl?.refreshBadge()
             }
-            const snap = sheetApi.captureWorkbookCheckpoint({
-                label: brief ? `AI 修改前：${brief}` : 'AI 修改前自动存档',
-                source: 'auto',
-                prompt,
-                sessionId: currentSession?.id || '',
-                targetRange
-            })
-            const saved = await saveCheckpoint(snap)
-            turnCheckpointId = saved?.checkpoint?.id || snap.id
-            archiveCtrl?.refreshBadge()
         }
-    })
+        if (isWordHost()) {
+            return new SheetAgent(createWordAgentOptions(wordApi, common))
+        }
+        return new SheetAgent({ ...common, sheetApi })
+    }
+
+    agent = makeAgentInstance()
 
     // 桥接：让外部 API 能操作当前表格
     bridge = createBridge()
@@ -1838,6 +2004,7 @@ async function init() {
     settingsCtrl.bind()
     archiveCtrl.bind()
     archiveCtrl.refreshBadge()
+    slashCtrl.bind()
 
     const switchMode = (next) => {
         if (streaming) {
@@ -1850,13 +2017,20 @@ async function init() {
     btnModeChat?.addEventListener('click', () => switchMode('chat'))
 
     // 快捷切模型浮层与上下文压缩浮层、高危操作二次确认弹窗事件
+    const syncUsageTitle = () => {
+        if (!_usageTitleDirty || !ctxEl) return
+        _usageTitleDirty = false
+        ctxEl.title = buildUsageTitle()
+    }
+    ctxEl?.addEventListener('mouseenter', syncUsageTitle)
+    ctxEl?.addEventListener('focus', syncUsageTitle)
     ctxEl?.addEventListener('click', (e) => {
         e.stopPropagation()
         if (!ctxMenuEl) return
         closeModelMenu()
         if (ctxMenuEl.hidden) {
-            renderCtxMenu()
             ctxMenuEl.hidden = false
+            renderCtxMenu()
         } else {
             closeCtxMenu()
         }
@@ -1891,6 +2065,12 @@ async function init() {
     modelMenuEl?.addEventListener('click', (e) => {
         e.stopPropagation()
         const target = e.target instanceof Element ? e.target : null
+        const thinkBtn = target?.closest('[data-think-effort]')
+        if (thinkBtn) {
+            const eff = thinkBtn.getAttribute('data-think-effort') || 'auto'
+            applyQuickModel({ reasoningEffort: eff })
+            return
+        }
         const recentBtn = target?.closest('[data-quick-model]')
         if (recentBtn) {
             const m = recentBtn.getAttribute('data-quick-model') || ''
@@ -1913,16 +2093,21 @@ async function init() {
     document.addEventListener('click', () => {
         closeModelMenu()
         closeCtxMenu()
+        slashCtrl.close()
     })
     document.addEventListener('keydown', (e) => {
         if (e.key === 'Escape') {
             closeModelMenu()
             closeCtxMenu()
+            slashCtrl.close()
             if (pendingConfirmResolve) pendingConfirmResolve(false)
         }
     })
     btnConfirmDeny?.addEventListener('click', () => {
         if (pendingConfirmResolve) pendingConfirmResolve(false)
+    })
+    btnConfirmAlt?.addEventListener('click', () => {
+        if (pendingConfirmResolve) pendingConfirmResolve('alt')
     })
     btnConfirmAllow?.addEventListener('click', () => {
         if (pendingConfirmResolve) pendingConfirmResolve(true)
@@ -1939,16 +2124,39 @@ async function init() {
             const btn = e.target instanceof Element ? e.target.closest('[data-mock]') : null
             if (!btn) return
             const act = btn.dataset.mock
-            if (act === 'enable') {
-                installMockApplication()
-                try {
-                    window.Application?.ApiEvent?.AddApiEventListener?.('NewWorkbook', refreshDocInfo)
-                    window.Application?.ApiEvent?.AddApiEventListener?.('WorkbookOpen', refreshDocInfo)
-                } catch { /* ignore */ }
+            const activateMockHost = (wordMode) => {
+                if (streaming) {
+                    nudge('正在执行任务，请结束后再切换演示宿主')
+                    return
+                }
+                if (wordMode) {
+                    installMockWordApplication({ force: true })
+                    try {
+                        window.Application?.ApiEvent?.AddApiEventListener?.('DocumentOpen', refreshDocInfo)
+                    } catch { /* ignore */ }
+                } else {
+                    installMockApplication({ force: true })
+                    try {
+                        window.Application?.ApiEvent?.AddApiEventListener?.('NewWorkbook', refreshDocInfo)
+                        window.Application?.ApiEvent?.AddApiEventListener?.('WorkbookOpen', refreshDocInfo)
+                    } catch { /* ignore */ }
+                }
+                agent = makeAgentInstance()
                 bridge = createBridge()
+                applyMode(mode, { persist: false, silent: true })
                 refreshDocInfo()
                 watchSelection()
-                toast('已启用演示工作簿（2026春季销售汇总.xlsx）')
+                if (!currentSession || currentSession.messages.length === 0) renderWelcome()
+                toast(wordMode
+                    ? '已启用演示 Word 文档（2026年第一季度经营分析报告.docx）'
+                    : '已启用演示工作簿（2026春季销售汇总.xlsx）')
+            }
+            if (act === 'enable' || act === 'switch-sheet') {
+                activateMockHost(false)
+                return
+            }
+            if (act === 'enable-word' || act === 'switch-word') {
+                activateMockHost(true)
                 return
             }
             const mock = window.__wpsMock
@@ -1961,9 +2169,15 @@ async function init() {
                 refreshDocInfo()
                 refreshSelection()
             } else if (act === 'sel') {
-                const cycle = ['A1:F6', 'D2:D6', 'B1:C4']
-                const next = cycle[(cycle.indexOf(mock.selection) + 1) % cycle.length]
-                mock.setSelection(next)
+                if (isWordHost()) {
+                    const cycle = [3, 5, 9]
+                    const next = cycle[Math.floor(Math.random() * cycle.length)]
+                    mock.setSelection(next)
+                } else {
+                    const cycle = ['A1:F6', 'D2:D6', 'B1:C4']
+                    const next = cycle[(cycle.indexOf(mock.selection) + 1) % cycle.length]
+                    mock.setSelection(next)
+                }
                 refreshSelection()
             }
         })
@@ -1979,6 +2193,7 @@ async function init() {
     })
 
     inputEl.addEventListener('keydown', (e) => {
+        if (slashCtrl.handleKeydown(e)) return
         if (e.key === 'Enter' && !e.shiftKey) {
             e.preventDefault()
             send()
@@ -2000,7 +2215,25 @@ async function init() {
         const copyMsg = target.closest('[data-act="copy"]')
         if (copyMsg) {
             const bubble = copyMsg.closest('.msg')?.querySelector('.bubble')
-            copyText(bubble ? bubble.innerText : '')
+            const rawPrompt = bubble?._entry?.rewind?.prompt
+            copyText(rawPrompt !== undefined ? rawPrompt : (bubble ? bubble.innerText : ''))
+            return
+        }
+
+        const rewindBtn = target.closest('[data-act="rewind-turn"]')
+        if (rewindBtn) {
+            const msgEl = rewindBtn.closest('.msg.user')
+            const bubble = msgEl?.querySelector('.bubble')
+            let entry = bubble && bubble._entry ? bubble._entry : null
+            if (!entry && currentSession && Array.isArray(currentSession.messages) && msgEl) {
+                const userEls = [...chatEl.querySelectorAll('.msg.user')]
+                const pos = userEls.indexOf(msgEl)
+                if (pos >= 0) {
+                    const userEntries = currentSession.messages.filter((m) => m && m.role === 'user')
+                    entry = userEntries[pos] || null
+                }
+            }
+            if (entry) await rewindToEntry(entry)
             return
         }
 
@@ -2024,12 +2257,22 @@ async function init() {
                 return
             }
             const run = currentSession && currentSession.run
-            if (!run || !Array.isArray(run.steps) || !run.steps.length) {
+            if (!run || (!Array.isArray(run.steps) || !run.steps.length) && (!Array.isArray(run.plan) || !run.plan.length)) {
                 appendMsg('assistant', '<span style="color:#8a919f">这条会话没有留下执行记录，无法接着做。</span>')
                 return
             }
             resume.closest('.msg.recovery')?.remove()
-            send(resumeBrief(run))
+            send(buildResumePrompt(run))
+            return
+        }
+
+        const dismissRecovery = target.closest('[data-act="dismiss-recovery"]')
+        if (dismissRecovery) {
+            if (currentSession?.run) {
+                currentSession.run.done = true
+                touchSession()
+            }
+            dismissRecovery.closest('.msg.recovery')?.remove()
             return
         }
 
@@ -2053,8 +2296,12 @@ async function init() {
             if (!cpId || !archiveCtrl) return
             undoCpBtn.disabled = true
             try {
-                await archiveCtrl.restoreById(cpId)
-                undoCpBtn.textContent = '已回退'
+                const out = await archiveCtrl.restoreById(cpId)
+                if (out) {
+                    undoCpBtn.textContent = '已回退'
+                } else {
+                    undoCpBtn.disabled = false
+                }
             } catch {
                 undoCpBtn.disabled = false
             }
@@ -2105,8 +2352,7 @@ async function init() {
 
     // 选区跟随：选中单元格就把地址挂到输入框上方
     btnSelClear.addEventListener('click', () => {
-        selMuted = selShown?.address || ''
-        selChip.hidden = true
+        selTracker.muteCurrent()
         inputEl.focus()
     })
     watchSelection()
@@ -2115,7 +2361,12 @@ async function init() {
     // 不 await —— 它内部先同步画好一个空会话，网络慢不该让面板看起来卡住。
     initSessions().catch(() => { /* 内部已兜底 */ })
 
-    setInterval(refreshDocInfo, 3000)
+    // 周期轮询走 fast 模式，并对慢宿主自适应退避（上一轮耗时 >500ms 自动跳过一轮防堆叠卡死）
+    setInterval(() => {
+        if (streaming || document.hidden) return
+        if (_skipNextDocPoll) { _skipNextDocPoll = false; return }
+        refreshDocInfo()
+    }, 10000)
     watchSourceChanges()
     inputEl.focus()
 }
@@ -2133,6 +2384,14 @@ async function init() {
 let srcStamp = ''
 
 async function watchSourceChanges() {
+    // 默认仅在显式开发模式（?dev=1 或 localStorage['wps-agent-dev-reload']==='1'）下启用热重载，
+    // 避免生产环境每 5 秒递归扫描 src/ 或意外刷新清空 Word 撤销栈。
+    let devReload = false
+    try {
+        devReload = /[?&]dev=1/i.test(location.search) || localStorage.getItem('wps-agent-dev-reload') === '1'
+    } catch { devReload = false }
+    if (!devReload) return
+
     const url = `${location.origin}/api/version`
     /*
      * 注意返回结构：服务端统一包了一层 { ok, result } ——
@@ -2151,7 +2410,7 @@ async function watchSourceChanges() {
     }
 
     setInterval(async () => {
-        if (abortCtrl) return   // 正在对话/请求，别把用户打断
+        if (abortCtrl || document.hidden) return   // 正在对话/请求或页面隐藏时暂停轮询
         // 有对话也可以刷：记录存在 sessionStorage 里，重启后自动还原
         try {
             const r = await fetch(url, { cache: 'no-store' })

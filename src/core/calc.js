@@ -45,9 +45,17 @@ function fail(code, msg) {
 function roundTo(x, d = 0) {
     const n = Math.trunc(Number(d) || 0)
     if (n < -12 || n > 12) throw fail('ERANGE', 'round 的小数位数要在 -12 到 12 之间。')
-    const k = Math.pow(10, n)
-    const v = Number(Number(x).toPrecision(15))
-    return (Math.sign(v) * Math.round(Math.abs(v) * k)) / k
+    const num = Number(x)
+    if (!Number.isFinite(num) || num === 0) return 0
+    const sign = num < 0 ? -1 : 1
+    // 用科学计数法显式拆尾数/指数移位，兼容 < 1e-6 与 >= 1e21（避免拼接双 e 得到 NaN）
+    const [mant, expStr] = Math.abs(num).toExponential(14).split('e')
+    const exp = Number(expStr)
+    const shifted = Number(`${mant}e${exp + n}`)
+    const rounded = Math.round(Number(shifted.toPrecision(15)))
+    const [rm, reStr] = Math.abs(rounded).toExponential(14).split('e')
+    const res = rounded === 0 ? 0 : Number(`${rm}e${Number(reStr) - n}`)
+    return res === 0 ? 0 : sign * (rounded < 0 ? -res : res)
 }
 
 /** 函数表：n 是 [最少参数, 最多参数]。 */
@@ -109,9 +117,12 @@ function tokenize(src) {
             continue
         }
 
+        const looksLikeSheetRef = /[!:]/.test(src)
         throw fail('ECHAR',
             `不认识的字符「${c}」（第 ${i + 1} 个）。只能写数字、+ - * / ^ % ( ) , 和函数名。` +
-            '不要写千分位逗号（1,234 会被当成两个参数）；取模用 mod(a,b)。')
+            (looksLikeSheetRef
+                ? ' calculate 是纯数字计算器，不支持工作表名或单元格区域引用（如 表!E2:E5）；请先用 profile_range 取汇总数，或直接把具体数字传进 calculate（如 sum(18000,22000)*0.1）。'
+                : '不要写千分位逗号（1,234 会被当成两个参数）；取模用 mod(a,b)。'))
     }
     return out
 }
@@ -248,16 +259,15 @@ export function evaluate(input) {
     if (!Number.isFinite(raw)) throw fail('ERANGE', `结果超出范围（${raw}），检查是否溢出。`)
 
     /*
-     * 12 位有效数字。
+     * 15 位有效数字（安全整数原样保留）。
      *
-     * 0.1+0.2 在二进制里是 0.30000000000000004，直接回给模型，它会当成「算错了」，
-     * 甚至把这个尾巴写进单元格。12 位足以覆盖 GPA/金额/百分比场景，
-     * 又刚好抹掉双精度尾部噪声。
+     * 0.1+0.2 在二进制里是 0.30000000000000004，toPrecision(15) 可精准抹掉双精度尾差，
+     * 同时不截断 13–15 位精确整数（如大额金额/长编号计算）及 round(大数, 2) 的小数位。
      */
-    const value = Number(raw.toPrecision(12))
+    const value = Number.isSafeInteger(raw) ? raw : Number(raw.toPrecision(15))
     const out = { expression: text, value }
     if (value !== raw) {
-        out.note = '已按 12 位有效数字取整（消除浮点误差），需要更精确请自行 round。'
+        out.note = '已按 15 位有效数字消除浮点尾差，需要指定小数位请自行 round。'
     }
     return out
 }

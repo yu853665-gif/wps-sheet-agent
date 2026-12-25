@@ -6,7 +6,7 @@
  *   2. 流式：渲染器会被「半截文本」反复调用（表格只到分隔行、代码块没闭合），
  *      这些中间态不能抛异常，也不能把已经渲染出来的部分搞乱。
  */
-import { mdRender, escapeHtml, decodeEntities } from '../src/ui/md.js'
+import { mdRender, escapeHtml, decodeEntities, sanitizeSavedHtml } from '../src/ui/md.js'
 
 let pass = 0
 const fails = []
@@ -27,8 +27,15 @@ function ok(cond, name, extra) {
     const out3 = mdRender('[点我](javascript:alert(1))')
     ok(!/href="javascript:/i.test(out3), 'javascript: 链接不会被渲染成 a', out3)
 
+    const out3b = mdRender('[点我](https://a.com"onmouseover="alert(1))')
+    ok(!/<a\s+href=.*onmouseover/i.test(out3b), '链接引号属性逃逸 XSS 被拦截', out3b)
+
     const out4 = mdRender('`<b>x</b>`')
     ok(!out4.includes('<b>'), '行内代码里的标签只当文本', out4)
+
+    const clean = sanitizeSavedHtml('<p>ok</p><script>alert(1)</script><a href="javascript:x" onclick="y()">z</a>')
+    ok(!/<script/i.test(clean) && !/onclick=/i.test(clean) && !/javascript:/i.test(clean) && clean.includes('<p>ok</p>'),
+        'sanitizeSavedHtml 清除脚本/事件属性/javascript 协议并保留安全内容', clean)
 }
 
 /* ---------------- 2. 基础结构 ---------------- */

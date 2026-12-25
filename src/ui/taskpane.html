@@ -72,6 +72,16 @@
             <input id="quickModelInput" type="text" placeholder="输入模型名切换，如 deepseek-chat">
             <button class="btn primary small" id="btnQuickModelApply" type="button">切换</button>
         </div>
+        <div class="qm-sec">
+            <div class="qm-sec-title">思考强度（推理模型）</div>
+            <div class="think-seg" id="quickThinkSeg" role="group" aria-label="思考强度">
+                <button class="think-opt active" type="button" data-think-effort="auto">自动</button>
+                <button class="think-opt" type="button" data-think-effort="off">关闭</button>
+                <button class="think-opt" type="button" data-think-effort="low">低</button>
+                <button class="think-opt" type="button" data-think-effort="medium">中</button>
+                <button class="think-opt" type="button" data-think-effort="high">高</button>
+            </div>
+        </div>
         <div class="qm-sec" id="quickRecentSec" hidden>
             <div class="qm-sec-title">最近使用</div>
             <div class="qm-list" id="quickRecentList"></div>
@@ -133,6 +143,7 @@
             <span class="sel-text" id="selText"></span>
             <button class="sel-x" id="btnSelClear" title="这次不附带选区">×</button>
         </div>
+        <div class="slash-menu" id="slashMenu" hidden></div>
         <div class="composer-box">
             <textarea id="input" rows="1" placeholder="说说要在表里做什么…"></textarea>
             <div class="composer-actions">
@@ -140,6 +151,7 @@
                     <button class="mode-opt active" type="button" id="btnModeAgent" data-mode="agent" title="编辑模式：允许读写并修改表格">Agent</button>
                     <button class="mode-opt" type="button" id="btnModeChat" data-mode="chat" title="Chat 只读模式：仅读取与分析，禁止修改表格">Chat 只读</button>
                 </div>
+                <button class="composer-tool-btn" id="btnSlashMenu" type="button" title="快捷指令与自定义提示词模板（输入 / 也可呼出）">/ 模板</button>
                 <span class="kbd-hint">Enter 发送 · Shift+Enter 换行</span>
                 <button class="btn stop" id="btnStop" hidden title="停止本轮任务">停止</button>
                 <button class="btn primary send" id="btnSend">
@@ -208,6 +220,16 @@
                 </label>
                 <label class="switch"><input type="checkbox" id="chkStream" checked><span class="track"></span><span>流式输出</span></label>
                 <label class="switch"><input type="checkbox" id="cfgThinking" checked><span class="track"></span><span>显示思考过程</span></label>
+                <label class="field">
+                    <span>推理模型思考强度</span>
+                    <select id="cfgReasoningEffort">
+                        <option value="auto">自动（默认，不显式传参）</option>
+                        <option value="off">关闭（极速，减少思考截断）</option>
+                        <option value="low">低（简洁推理）</option>
+                        <option value="medium">中（均衡推理）</option>
+                        <option value="high">高（深度推理）</option>
+                    </select>
+                </label>
                 <label class="switch"><input type="checkbox" id="cfgPlanFirst" checked><span class="track"></span><span>先规划再执行</span></label>
                 <label class="switch"><input type="checkbox" id="chkAutoOpen" checked><span class="track"></span><span>启动 WPS 时自动打开面板</span></label>
                 <label class="switch"><input type="checkbox" id="cfgConfirmDestructive"><span class="track"></span><span>高危操作前二次确认（删表/清空/排序/去重）</span></label>
@@ -300,6 +322,18 @@
             <button class="sess-tab" id="tabSheetBackups" data-tab="backups">表内备份</button>
         </div>
 
+        <div class="archive-filter" id="archiveFilterBar">
+            <div class="af-pills">
+                <button class="af-pill active" type="button" data-filter="all">全部</button>
+                <button class="af-pill" type="button" data-filter="manual">手动</button>
+                <button class="af-pill" type="button" data-filter="auto">改前自动</button>
+                <button class="af-pill" type="button" data-filter="pinned">已置顶</button>
+            </div>
+            <input id="archiveSearchInput" type="search" maxlength="60" placeholder="按备注或表名筛选…">
+        </div>
+
+        <div class="archive-status" id="archiveStatus" hidden></div>
+
         <div class="sess-list" id="archiveList"></div>
 
         <div class="sess-foot">
@@ -309,7 +343,48 @@
             <button class="btn ghost small danger" id="btnCleanupSheetBackups" type="button" hidden>清理旧备份</button>
         </div>
 
-        <p class="hint">Agent 每次首次修改表格前会自动存一份「时间点存档」到 <code>checkpoints/</code>（含值与公式）；回退前还会自动保护当前状态，误回退也能反悔。</p>
+        <p class="hint" id="archiveHint">Agent 每次首次修改表格前会自动存一份「时间点存档」到 <code>checkpoints/</code>（含值与公式）；回退前还会自动保护当前状态，误回退也能反悔。</p>
+    </div>
+</div>
+
+<!-- 自定义斜杠指令模板弹窗 -->
+<div class="modal" id="templateModal" hidden>
+    <div class="modal-box template-box">
+        <div class="modal-head">
+            <h3 id="tplModalTitle">新建自定义模板</h3>
+            <button class="icon-btn" id="btnCloseTplModal" title="关闭" aria-label="关闭">
+                <svg viewBox="0 0 24 24" width="15" height="15" fill="none">
+                    <path d="M6 6l12 12M18 6 6 18" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
+                </svg>
+            </button>
+        </div>
+        <div class="modal-body">
+            <label class="field">
+                <span>命令名（不含斜杠，如：月报、周汇总）</span>
+                <input id="tplCmdInput" type="text" maxlength="24" placeholder="如：月报">
+            </label>
+            <label class="field">
+                <span>显示标题</span>
+                <input id="tplNameInput" type="text" maxlength="40" placeholder="如：月度销售汇总报表">
+            </label>
+            <label class="field">
+                <span>适用宿主</span>
+                <select id="tplHostSelect">
+                    <option value="sheet">仅 WPS 表格</option>
+                    <option value="word">仅 WPS 文字</option>
+                    <option value="all">表格与文字通用</option>
+                </select>
+            </label>
+            <label class="field">
+                <span>提示词内容</span>
+                <textarea id="tplPromptInput" rows="5" maxlength="2000" placeholder="输入希望 Agent 执行的完整规范与步骤…"></textarea>
+            </label>
+        </div>
+        <div class="modal-actions">
+            <button class="btn ghost" id="btnCancelTpl" type="button">取消</button>
+            <span class="modal-spacer"></span>
+            <button class="btn primary" id="btnSaveTpl" type="button">保存模板</button>
+        </div>
     </div>
 </div>
 
@@ -326,6 +401,7 @@
         <div class="modal-actions">
             <button class="btn ghost" id="btnConfirmDeny" type="button">取消</button>
             <span class="modal-spacer"></span>
+            <button class="btn ghost small" id="btnConfirmAlt" type="button" hidden></button>
             <button class="btn danger" id="btnConfirmAllow" type="button">确认执行</button>
         </div>
     </div>

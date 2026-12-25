@@ -15,13 +15,14 @@ import http from 'node:http'
 import { spawn } from 'node:child_process'
 import { WebSocketServer } from 'ws'
 import { randomUUID } from 'node:crypto'
-import { readFileSync, existsSync, statSync, writeFileSync, mkdirSync, readdirSync, openSync, closeSync, renameSync } from 'node:fs'
+import { readFileSync, existsSync, statSync, writeFileSync, mkdirSync, readdirSync, openSync, closeSync, renameSync, unlinkSync } from 'node:fs'
 import { dirname, join, extname, normalize } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { homedir } from 'node:os'
 import { SessionStore, sessionStoreInfo } from './sessions.js'
 import { CheckpointStore, checkpointStoreInfo } from './checkpoints.js'
 import { LOG_DIR, LOG_FILE, PID_FILE, SUP_PID_FILE, STOP_FLAG } from './paths.js'
+import { writeJsonAtomic as writeJsonAtomicFile } from './utils.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 
@@ -40,10 +41,13 @@ function readBlockStore() {
     } catch { return {} }
 }
 
+function writeJsonAtomic(file, data, pretty = false) {
+    writeJsonAtomicFile(file, data, { pretty, ensureDir: true, uniqueTmp: true })
+}
+
 function writeBlockStore(all) {
     try {
-        mkdirSync(dirname(BLOCKS_FILE), { recursive: true })
-        writeFileSync(BLOCKS_FILE, JSON.stringify(all))
+        writeJsonAtomic(BLOCKS_FILE, all, false)
     } catch { /* 落盘失败不影响写表格本身 */ }
 }
 
@@ -133,13 +137,32 @@ function readUserConfig() {
     }
 }
 
-/** 写入持久化配置。 */
+/** 写入持久化配置（临时文件 + rename 原子写，防止崩溃写坏变空）。 */
 function writeUserConfig(cfg) {
     try {
-        if (!existsSync(DATA_DIR)) mkdirSync(DATA_DIR, { recursive: true })
-        writeFileSync(USER_CONFIG_FILE, JSON.stringify(cfg, null, 2), 'utf8')
+        writeJsonAtomic(USER_CONFIG_FILE, cfg, true)
     } catch (e) {
         throw new Error(`写入配置文件失败：${e.message}`)
+    }
+}
+
+/**
+ * 校验浏览器 CORS Origin 是否来自本机或 WPS 加载项内嵌视图。
+ * 拒绝任意第三方网站跨站读取 /config（含明文 API Key）或调用本地表格写入接口。
+ */
+export function isAllowedOrigin(origin) {
+    if (!origin) return true
+    const s = String(origin).trim()
+    if (!s) return true
+    // 拒绝 Origin: null（任意第三方网页可通过 <iframe sandbox> 伪造 Origin: null 跨站读取本机 /config）
+    if (s === 'null') return false
+    try {
+        const u = new URL(s)
+        if (u.protocol !== 'http:' && u.protocol !== 'https:') return false
+        const h = u.hostname.toLowerCase()
+        return h === '127.0.0.1' || h === 'localhost' || h === '::1' || h === '[::1]'
+    } catch {
+        return false
     }
 }
 
@@ -177,8 +200,17 @@ const clientState = new Map()
  * 桥接层
  * ------------------------------------------------------------------ */
 
-/** 耗时可能较长的操作：整表读取、批量填充、排序、复制。给 15 秒肯定不够。 */
-const SLOW_OPS = new Set(['read', 'inspect', 'fill_formula', 'sort', 'shift', 'copy', 'format', 'clear'])
+/** 耗时可能较长的操作（与实际派发的 bridge op 名严格对齐）：给 60 秒超时避免 15 秒误中断。 */
+const SLOW_OPS = new Set([
+    'read', 'inspect', 'fill_formula', 'sort', 'shift', 'copy', 'format', 'clear',
+    'filter_to_sheet', 'filter', 'analyze', 'analyze_sheet', 'audit', 'audit_range',
+    'profile', 'group_summary', 'create_pivot', 'link_formulas', 'batch', 'batch_tx', 'manage_sheet', 'manage_workbook', 'sheet',
+    'paste_values', 'dedupe', 'remove_duplicates', 'replace', 'coerce_numbers',
+    'reconcile', 'recheck', 'trace_formula', 'lint_range',
+    'word_thesis', 'word_audit', 'word_toc', 'word_proofread', 'word_preset',
+    'word_format', 'word_batch',
+    'word_format_thesis', 'word_audit_doc', 'word_insert_toc'
+])
 
 /**
  * 参数的简短摘要，只为日志可读（不要把整张表的内容写进日志）。
@@ -200,16 +232,36 @@ function briefParams(params) {
     return parts.join(' ')
 }
 
-/**
- * 向所有已连接的加载项广播一个命令，并等待第一个响应。
- *
- * 日志里会留下每个 op 的耗时与参数摘要 —— 这是排查「复杂任务卡住」的唯一线索：
- * 加载项内的工具调用不经过 HTTP，路由日志里根本看不到它们。
- *
- * @param {object} cmd { op, params }
- * @param {number} [timeoutMs] 超时；不传则按 op 自动分级
- */
-function dispatch(cmd, timeoutMs) {
+/** 按宿主类型（et / wps）筛选已就绪的在线加载项客户端。 */
+function clientsFor(targetApp = 'et') {
+    const out = []
+    for (const ws of clients) {
+        if (ws.readyState !== 1) continue
+        // 未完成身份识别（ws._appType === null）的客户端先不盲目当作 et，避免 Word 连接瞬间误收表格写命令
+        if (!ws._appType) continue
+        if (ws._appType === targetApp) out.push(ws)
+    }
+    return out
+}
+
+function selectTargetClient(targets, cmd) {
+    if (!targets.length) return null
+    if (targets.length === 1) return targets[0]
+    const wantBook = String(cmd?.params?.book || '').trim().toLowerCase()
+    if (wantBook) {
+        for (let i = targets.length - 1; i >= 0; i--) {
+            const st = clientState.get(targets[i]._cid)
+            const docName = String(st?.document || '').trim().toLowerCase()
+            if (docName && (docName === wantBook || docName.endsWith(wantBook) || docName.includes(wantBook))) {
+                return targets[i]
+            }
+        }
+    }
+    // 默认选最近连接（最后活跃）的单个客户端，绝不把写操作广播到全部窗口造成重复写入
+    return targets[targets.length - 1]
+}
+
+function dispatch(cmd, timeoutMs, targetApp = 'et') {
     const op = (cmd && cmd.op) || '?'
     const budget = timeoutMs ?? (SLOW_OPS.has(cmd && cmd.op) ? 60000 : 15000)
     const started = Date.now()
@@ -219,13 +271,16 @@ function dispatch(cmd, timeoutMs) {
     const trace = (ok, detail) => {
         const dur = Date.now() - started
         const slow = dur >= 1500 ? ' [SLOW]' : ''
-        if (ok) console.log(`[op] ${op} ${dur}ms${slow}  ${brief}`)
-        else console.log(`[op] ${op} ${dur}ms FAILED${slow}  ${brief}  ⟵ ${detail}`)
+        if (ok) console.log(`[op:${targetApp}] ${op} ${dur}ms${slow}  ${brief}`)
+        else console.log(`[op:${targetApp}] ${op} ${dur}ms FAILED${slow}  ${brief}  ⟵ ${detail}`)
     }
 
     return new Promise((resolve, reject) => {
-        if (!clients.size) {
-            reject(new Error('没有已连接的 WPS 加载项。请在 WPS 表格中打开「表格 Agent」面板以建立连接。'))
+        const targets = clientsFor(targetApp)
+        const targetWs = selectTargetClient(targets, cmd)
+        if (!targetWs) {
+            const label = targetApp === 'wps' ? 'WPS 文字（Word）中打开「文档 Agent」' : 'WPS 表格中打开「表格 Agent」'
+            reject(new Error(`没有已连接的 WPS 加载项。请在${label}面板以建立连接。`))
             return
         }
         // 加载项里的 JS 是单线程：前一个没回来，后面全在排队。
@@ -246,14 +301,21 @@ function dispatch(cmd, timeoutMs) {
         }, budget)
 
         pending.set(id, {
+            targetApp,
+            ws: targetWs,
             resolve: (v) => { trace(true); resolve(v) },
             reject: (e) => { trace(false, String(e && e.message || e)); reject(e) },
             timer
         })
 
         const payload = JSON.stringify({ id, ...cmd })
-        for (const ws of clients) {
-            if (ws.readyState === 1) ws.send(payload)
+        try {
+            targetWs.send(payload)
+        } catch (err) {
+            clearTimeout(timer)
+            pending.delete(id)
+            trace(false, `send failed: ${err?.message || err}`)
+            reject(new Error(`向加载项发送命令失败：${err?.message || err}`))
         }
     })
 }
@@ -268,6 +330,7 @@ function dispatch(cmd, timeoutMs) {
  * ------------------------------------------------------------------ */
 
 let _toolCatalogCache = null
+let _wordToolCatalogCache = null
 
 async function toolCatalog() {
     if (_toolCatalogCache) return _toolCatalogCache
@@ -279,6 +342,18 @@ async function toolCatalog() {
         _toolCatalogCache = []
     }
     return _toolCatalogCache
+}
+
+async function wordToolCatalog() {
+    if (_wordToolCatalogCache) return _wordToolCatalogCache
+    try {
+        const mod = await import('../src/core/word-tools.js')
+        _wordToolCatalogCache = mod.WORD_TOOL_SCHEMAS || []
+    } catch (e) {
+        console.warn(`[admin] failed to load word tool schemas: ${e.message}`)
+        _wordToolCatalogCache = []
+    }
+    return _wordToolCatalogCache
 }
 
 /** REST 接口的用途说明（未登记的新接口会显示为空，至少不会被藏起来）。 */
@@ -309,7 +384,13 @@ const REST_DOC = {
     'POST /api/copy': '复制区域（可跨表、可只复制值）',
     'POST /api/autofit': '自适应列宽/行高',
     'POST /api/freeze': '冻结窗格',
+    'POST /api/chart': '图表管理（创建/列出/修改/删除/导出图片）',
+    'POST /api/image': '表格图片管理（插入/列出/调整/删除/区域导出图片）',
+    'POST /api/pivot': '创建数据透视表（auto/native/matrix）',
+    'POST /api/link-formulas': '按列名语义生成零错位跨表联动公式（columns/metrics/lookup）',
     'POST /api/sheet': '新增/删除/重命名工作表',
+    'POST /api/workbook': '新建/列出/安全关闭工作簿',
+    'POST /api/batch-tx': '带 cells/full 事务回滚的批量工具调用',
     'POST /api/recalculate': '重算',
     'POST /api/inspect': '区域概览',
     'POST /api/selection': '当前选区（preview:true 带前几行内容）',
@@ -323,9 +404,28 @@ const REST_DOC = {
     'POST /api/batch': '一次执行多步',
     'POST /api/probe': '加载项能力与耗时探测',
     'POST /api/reload': '让面板重新载入',
+    'POST /api/service/restart': '重启本地服务（单实例安全）',
+    'POST /api/service/stop': '停止本地服务（立停止闸门，不自动复活）',
     'GET /api/sessions': '会话列表（?id=xxx 取单个会话全文）',
     'POST /api/sessions': '会话保存/归档/改名/删除/切换',
-    'POST /llm/chat': 'LLM 代理（流式 SSE）',
+    'GET /api/checkpoints': '存档中心列表（支持 ?doc=&kind=sheet|word 或 ?id=xxx）',
+    'POST /api/checkpoints': '存档中心写入（save/update/delete/clear，支持 kind 隔离）',
+    'GET /api/word/info': 'Word 文档基本信息（段数/字数/表格数）',
+    'GET /api/word/context': 'Word 文档上下文快照',
+    'GET /api/word/selection': 'Word 当前选区快照',
+    'GET /api/word/thesis-analyze': 'Word 论文结构与 GB/T 合规分析',
+    'GET /api/word/sections': 'Word 分节、页面设置与页眉页脚大纲',
+    'GET /api/word/undo': 'Word 内存撤销快照栈列表',
+    'POST /api/word/read': 'Word 分页读取段落',
+    'POST /api/word/audit': 'Word 文档全面体检',
+    'POST /api/word/table': 'Word 插入原生表格（支持三线表）',
+    'POST /api/word/insert': 'Word 插入正文段落',
+    'POST /api/word/heading': 'Word 插入标题段落',
+    'POST /api/word/thesis': 'Word 学术论文专项排版',
+    'POST /api/word/proofread': 'Word 本地中文校对与自动修复',
+    'POST /api/word/toc': 'Word 目录域插入/刷新/检视',
+    'POST /api/word/undo': 'Word 撤销最近 N 步修改',
+    'POST /llm/chat': 'LLM 代理（流式 SSE，支持思考强度参数转发）',
     'POST /log': '面板上报错误日志',
     'GET /config': '读取面板配置（API Key 已脱敏）',
     'POST /config': '保存面板配置',
@@ -361,7 +461,7 @@ function readOpsTail(n) {
         for (let i = all.length - 1; i >= 0 && picked.length < n; i--) {
             const line = all[i]
             if (!line) continue
-            if (/^\s*\[op\]|^\s*\[queue\]|\[bridge\]|\[client|\[fatal\]|⟵/.test(line)) {
+            if (/^\s*\[op(?::[^\]]+)?\]|^\s*\[queue\]|\[bridge\]|\[client|\[fatal\]|⟵/.test(line)) {
                 picked.push(line.trim())
             }
         }
@@ -396,11 +496,12 @@ function authorized(req) {
     return bearer === CONFIG.token || xToken === CONFIG.token
 }
 
-/** 读取请求体 JSON。 */
+/** 读取请求体 JSON（按 Buffer 拼接后一次性按 UTF-8 解码，严禁逐 chunk 字符串拼接以免切断多字节中文产生 \uFFFD）。 */
 function readBody(req, limit = 2 * 1024 * 1024) {
     return new Promise((resolve, reject) => {
         const LIMIT = limit
-        let raw = ''
+        const chunks = []
+        let byteLen = 0
         let tooLarge = false
         req.on('data', (chunk) => {
             /*
@@ -412,11 +513,14 @@ function readBody(req, limit = 2 * 1024 * 1024) {
              * 现在继续把剩余数据排空（不累积），等 end 后正常回一个 413。
              */
             if (tooLarge) return
-            raw += chunk
-            if (raw.length > LIMIT) {
+            const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+            byteLen += buf.length
+            if (byteLen > LIMIT) {
                 tooLarge = true
-                raw = ''
+                chunks.length = 0
+                return
             }
+            chunks.push(buf)
         })
         req.on('end', () => {
             if (tooLarge) {
@@ -424,8 +528,9 @@ function readBody(req, limit = 2 * 1024 * 1024) {
                 err.status = 413
                 return reject(err)
             }
-            if (!raw) return resolve({})
+            if (!chunks.length) return resolve({})
             try {
+                const raw = Buffer.concat(chunks, byteLen).toString('utf8')
                 resolve(JSON.parse(raw))
             } catch {
                 reject(new Error('请求体不是合法 JSON'))
@@ -448,6 +553,7 @@ const RAW_ROUTES = new Set(['GET /health', 'GET /status'])
  * 形成死锁。服务只监听本机，配置又落在用户可读写的目录，鉴权在这里没有实际收益。
  */
 const AUTH_EXEMPT = new Set([
+    'GET /health', 'GET /api/version',
     'GET /config', 'POST /config', 'POST /log',
     'GET /api/sessions', 'POST /api/sessions',
     'GET /api/checkpoints', 'POST /api/checkpoints'
@@ -479,47 +585,78 @@ function logRequest(req, res, ms) {
     )
 }
 
+let activeHttpServer = null
+
+/** 读取看门狗 PID 与存活状态，供 /health 与重启接口使用。 */
+function readWatchdogStatus() {
+    let watchdogPid = null
+    let watchdogAlive = false
+    try {
+        if (existsSync(SUP_PID_FILE)) {
+            const p = Number(readFileSync(SUP_PID_FILE, 'utf8').trim())
+            if (p > 0) {
+                watchdogPid = p
+                process.kill(p, 0)
+                watchdogAlive = true
+            }
+        }
+    } catch {
+        watchdogAlive = false
+    }
+    return { watchdogPid, watchdogAlive }
+}
+
 /**
  * API 路由表。
  * 每个处理函数收到 (body, query) 并返回结果对象。
  */
 const ROUTES = {
-    'GET /health': async () => ({
-        ok: true,
-        service: 'wps-sheet-agent',
-        pid: process.pid,
-        uptime: Math.round(process.uptime()),
-        startedAt: BOOT_AT,
-        clients: clients.size,
-        clientStates: [...clientState.values()],
-        version: '1.0.0'
-    }),
+    'GET /health': async () => {
+        const wd = readWatchdogStatus()
+        return {
+            ok: true,
+            service: 'wps-sheet-agent',
+            port: CONFIG.port,
+            pid: process.pid,
+            watchdogPid: wd.watchdogPid,
+            watchdogAlive: wd.watchdogAlive,
+            uptime: Math.round(process.uptime()),
+            startedAt: BOOT_AT,
+            clients: clients.size,
+            etConnected: clientsFor('et').length,
+            wpsConnected: clientsFor('wps').length,
+            clientStates: [...clientState.values()],
+            checkpoints: checkpoints.list().counts,
+            version: '1.0.0'
+        }
+    },
 
     'GET /status': async () => ({
         clients: clients.size,
         clients_detail: [...clientState.values()],
         // 会话条数：排查「对话没了」时先看这里，区分「没存」和「没读到」
-        sessions: sessionStoreInfo(DATA_DIR).files
+        sessions: sessionStoreInfo(DATA_DIR).files,
+        checkpoints: checkpoints.list().counts
     }),
 
     /** 读取区域值 */
     'POST /api/read': async (body) => {
         // address 可省略：省掉表示读当前工作表整张已用区域，与 Agent 侧一致
-        const { address, formula, maxRows, verify, offset, visibleOnly } = body || {}
+        const { address, book, formula, maxRows, verify, offset, visibleOnly, header, where } = body || {}
         return dispatch({
             op: 'read',
-            params: { address, formula: !!formula, maxRows, verify: !!verify, offset, visibleOnly }
+            params: { address, book, formula: !!formula, maxRows, verify: !!verify, offset, visibleOnly, header, where }
         })
     },
 
     /** 写入值或公式 */
     'POST /api/write': async (body) => {
-        const { address, value, formula, asText, createSheet, sheets, values, verify } = body || {}
+        const { address, book, value, formula, asText, createSheet, sheets, values, verify } = body || {}
         if (!address) throw new Error('缺少参数 address')
         return dispatch({
             op: 'write',
             params: {
-                address, value, formula: !!formula, asText: !!asText, createSheet: !!createSheet,
+                address, book, value, formula: !!formula, asText: !!asText, createSheet: !!createSheet,
                 sheets: Array.isArray(sheets) && sheets.length ? sheets : undefined,
                 values: values && typeof values === 'object' && !Array.isArray(values) ? values : undefined,
                 verify: !!verify
@@ -537,10 +674,10 @@ const ROUTES = {
 
     /** 批量填充公式 */
     'POST /api/fill-formula': async (body) => {
-        const { address, template } = body || {}
+        const { address, template, book, anchor } = body || {}
         if (!address) throw new Error('缺少参数 address')
         if (!template) throw new Error('缺少参数 template')
-        return dispatch({ op: 'fill_formula', params: { address, template } })
+        return dispatch({ op: 'fill_formula', params: { address, template, book, anchor } })
     },
 
     /** 填数字序列 */
@@ -575,16 +712,28 @@ const ROUTES = {
         return dispatch({ op: 'dedupe', params: { address, columns, header, backup } })
     },
 
-    /** 按条件筛选导出到新表（源表不动） */
+    /** 按条件筛选/合并/拆分导出到新表（支持 linkMode: filter/vstack） */
     'POST /api/filter-to-sheet': async (body) => {
-        const { source, address, filter, target, columns, header, createSheet, backup } = body || {}
-        const src = source || address
-        if (!src) throw new Error('缺少参数 source')
-        if (!filter) throw new Error('缺少参数 filter（如 C2>=60）')
-        if (!target) throw new Error('缺少参数 target（如 筛选结果）')
+        const {
+            sources, source, address, filter, where, target, targetBook, columns, header, createSheet, backup,
+            dedupeBy, sourceColumn, splitBy, linkMode, overwrite, maxSheets, book, style,
+            autoStyle, sortGroups, blankLabel, headroomRows, fallbackStatic
+        } = body || {}
+        const src = (Array.isArray(sources) && sources.length) ? sources : (source || address)
+        if (!src) throw new Error('缺少参数 source 或 sources')
+        const isMultiMerge = Array.isArray(sources) && sources.length > 0
+        if (!splitBy && linkMode !== 'vstack' && !isMultiMerge && !filter && !where) {
+            throw new Error('缺少参数 filter（如 C2>=60）')
+        }
+        if (!splitBy && !target) throw new Error('缺少参数 target（如 筛选结果）')
         return dispatch({
             op: 'filter_to_sheet',
-            params: { source: src, filter, target, columns, header, createSheet, backup }
+            params: {
+                ...(isMultiMerge ? { sources } : { source: src }),
+                filter, where, target, targetBook, columns, header, createSheet, backup,
+                dedupeBy, sourceColumn, splitBy, linkMode, overwrite, maxSheets, book, style,
+                autoStyle, sortGroups, blankLabel, headroomRows, fallbackStatic
+            }
         })
     },
 
@@ -640,9 +789,10 @@ const ROUTES = {
         throw new Error('控制台页面缺失：admin/index.html')
     },
 
-    /** 功能目录：Agent 工具 + REST 接口（控制台左侧列表） */
+    /** 功能目录：双宿主 Agent 工具 + REST 接口（控制台左侧列表） */
     'GET /api/features': async () => ({
         tools: await toolCatalog(),
+        wordTools: await wordToolCatalog(),
         rest: restCatalog(),
         generatedAt: new Date().toISOString()
     }),
@@ -669,9 +819,20 @@ const ROUTES = {
 
     /** 管理工作表 */
     'POST /api/sheet': async (body) => {
-        const { action, name, newName, activate, backup, confirm } = body || {}
+        const { action, name, newName, activate, backup, confirm, book } = body || {}
         if (!action) throw new Error('缺少参数 action')
-        return dispatch({ op: 'manage_sheet', params: { action, name, newName, activate, backup, confirm } })
+        return dispatch({ op: 'manage_sheet', params: { action, name, newName, activate, backup, confirm, book } })
+    },
+
+    /** 管理工作簿（list / new / close） */
+    'POST /api/workbook': async (body) => {
+        const { action, name, save, allowActive } = body || {}
+        return dispatch({ op: 'manage_workbook', params: { action: action || 'list', name, save: save === true, allowActive: allowActive === true } })
+    },
+
+    /** 事务批量工具执行（直接复用前端工具层 batch，支持 transaction: true / 'cells' / 'full'） */
+    'POST /api/batch-tx': async (body) => {
+        return dispatch({ op: 'batch_tx', params: body || {} }, 60000)
     },
 
     /** 重算 */
@@ -680,24 +841,24 @@ const ROUTES = {
 
     /** 列画像：去重值 + 频次 + 数值统计（统计类请求的正解） */
     'POST /api/profile': async (body) => {
-        const { address, topN, header, exclude } = body || {}
-        return dispatch({ op: 'profile', params: { address, topN, header, exclude } })
+        const { address, book, topN, header, exclude } = body || {}
+        return dispatch({ op: 'profile', params: { address, book, topN, header, exclude } })
     },
 
     /** 脏数据体检：与面板里 audit_range 同一实现 */
     'POST /api/audit': async (body) => {
-        const { address, addresses, key, header, required } = body || {}
-        return dispatch({ op: 'audit_range', params: { address, addresses, key, header, required } })
+        const { address, addresses, book, key, header, required } = body || {}
+        return dispatch({ op: 'audit_range', params: { address, addresses, book, key, header, required } })
     },
 
     /** 多表一站式分析：分组聚合 + 落块 + 回读，与面板里 analyze_sheet 同一实现 */
     'POST /api/analyze': async (body) => {
-        const { sheets, address, header, groupBy, aggs, sortBy, sortDir, topN, out, outSheet, exclude, verify } = body || {}
+        const { sheets, address, book, spec, header, groupBy, aggs, sortBy, sortDir, topN, out, outSheet, exclude, verify } = body || {}
         if (!Array.isArray(sheets) || !sheets.length) throw new Error('缺少参数 sheets（表名数组）')
-        if (!groupBy) throw new Error('缺少参数 groupBy')
+        if (!groupBy && !spec) throw new Error('缺少参数 groupBy')
         return dispatch({
             op: 'analyze',
-            params: { sheets, address, header, groupBy, aggs, sortBy, sortDir, topN, out, outSheet, exclude, verify }
+            params: { sheets, address, book, spec, header, groupBy, aggs, sortBy, sortDir, topN, out, outSheet, exclude, verify }
         })
     },
 
@@ -752,10 +913,10 @@ const ROUTES = {
     /** 分组聚合：与面板里 profile_range 的 groupBy 分支同一实现 */
     'POST /api/group-summary': async (body) => {
         // addresses：多张同构表一次分组（REST 与工具 op 必须同一套入参）
-        const { address, addresses, groupBy, aggs, sortBy, sortDir, topN, header, exclude, asTable } = body || {}
+        const { address, addresses, book, groupBy, aggs, sortBy, sortDir, topN, header, exclude, where, asTable } = body || {}
         return dispatch({
             op: 'group_summary',
-            params: { address, addresses, groupBy, aggs, sortBy, sortDir, topN, header, exclude, asTable }
+            params: { address, addresses, book, groupBy, aggs, sortBy, sortDir, topN, header, exclude, where, asTable }
         })
     },
 
@@ -827,6 +988,73 @@ const ROUTES = {
         return dispatch({ op: 'freeze', params: { target: target || 'row', sheet } })
     },
 
+    /** 图表管理（创建 / 列出 / 修改 / 删除 / 导出） */
+    'POST /api/chart': async (body) => {
+        return dispatch({ op: 'manage_chart', params: body || {} })
+    },
+
+    /** 图片管理（插入 / 列出 / 调整 / 删除 / 区域导出图片） */
+    'POST /api/image': async (body) => {
+        return dispatch({ op: 'manage_image', params: body || {} })
+    },
+
+    /** 创建数据透视表（auto / native / matrix） */
+    'POST /api/pivot': async (body) => {
+        const { address } = body || {}
+        if (!address) throw new Error('缺少参数 address')
+        return dispatch({ op: 'create_pivot', params: body || {} })
+    },
+
+    /** 语义化跨表联动公式生成（columns / metrics / lookup） */
+    'POST /api/link-formulas': async (body) => {
+        return dispatch({ op: 'link_formulas', params: body || {} })
+    },
+
+    /* ---------------- WPS 文字（Word）REST API ---------------- */
+
+    'GET /api/word/info': async () => dispatch({ op: 'word_info', params: {} }, undefined, 'wps'),
+    'GET /api/word/context': async () => dispatch({ op: 'word_context', params: {} }, undefined, 'wps'),
+    'GET /api/word/selection': async () => dispatch({ op: 'word_selection', params: {} }, undefined, 'wps'),
+    'GET /api/word/thesis-analyze': async () => dispatch({ op: 'word_thesis_analyze', params: {} }, undefined, 'wps'),
+    'POST /api/word/read': async (body) => dispatch({ op: 'word_read', params: body || {} }, undefined, 'wps'),
+    'POST /api/word/read-range': async (body) => dispatch({ op: 'word_read_range', params: body || {} }, undefined, 'wps'),
+    'POST /api/word/search': async (body) => dispatch({ op: 'word_search', params: body || {} }, undefined, 'wps'),
+    'POST /api/word/find': async (body) => dispatch({ op: 'word_find_positions', params: body || {} }, undefined, 'wps'),
+    'POST /api/word/doc': async (body) => dispatch({ op: 'word_manage_doc', params: body || {} }, undefined, 'wps'),
+    'POST /api/word/insert': async (body) => dispatch({ op: 'word_insert', params: body || {} }, undefined, 'wps'),
+    'POST /api/word/replace-para': async (body) => dispatch({ op: 'word_replace_para', params: body || {} }, undefined, 'wps'),
+    'POST /api/word/replace-range': async (body) => dispatch({ op: 'word_replace_range', params: body || {} }, undefined, 'wps'),
+    'POST /api/word/replace': async (body) => dispatch({ op: 'word_replace', params: body || {} }, undefined, 'wps'),
+    'POST /api/word/delete-para': async (body) => dispatch({ op: 'word_delete_para', params: body || {} }, undefined, 'wps'),
+    'POST /api/word/heading': async (body) => dispatch({ op: 'word_heading', params: body || {} }, undefined, 'wps'),
+    'POST /api/word/smart-fill': async (body) => dispatch({ op: 'word_smart_fill', params: body || {} }, undefined, 'wps'),
+    'POST /api/word/lists': async (body) => dispatch({ op: 'word_lists', params: body || {} }, undefined, 'wps'),
+    'POST /api/word/table': async (body) => dispatch({ op: 'word_table_insert', params: body || {} }, undefined, 'wps'),
+    'POST /api/word/table-read': async (body) => dispatch({ op: 'word_table_read', params: body || {} }, undefined, 'wps'),
+    'POST /api/word/table-manage': async (body) => dispatch({ op: 'word_table_manage', params: body || {} }, undefined, 'wps'),
+    'POST /api/word/bookmarks': async (body) => dispatch({ op: 'word_bookmarks', params: body || {} }, undefined, 'wps'),
+    'POST /api/word/image': async (body) => dispatch({ op: 'word_image', params: body || {} }, undefined, 'wps'),
+    'POST /api/word/hyperlinks': async (body) => dispatch({ op: 'word_hyperlinks', params: body || {} }, undefined, 'wps'),
+    'POST /api/word/notes': async (body) => dispatch({ op: 'word_notes', params: body || {} }, undefined, 'wps'),
+    'POST /api/word/captions': async (body) => dispatch({ op: 'word_captions', params: body || {} }, undefined, 'wps'),
+    'POST /api/word/format': async (body) => dispatch({ op: 'word_format', params: body || {} }, undefined, 'wps'),
+    'POST /api/word/format-text': async (body) => dispatch({ op: 'word_format_text', params: body || {} }, undefined, 'wps'),
+    'POST /api/word/copy-format': async (body) => dispatch({ op: 'word_copy_format', params: body || {} }, undefined, 'wps'),
+    'POST /api/word/preset': async (body) => dispatch({ op: 'word_preset', params: body || {} }, undefined, 'wps'),
+    'POST /api/word/thesis': async (body) => dispatch({ op: 'word_thesis', params: body || {} }, undefined, 'wps'),
+    'POST /api/word/page-setup': async (body) => dispatch({ op: 'word_page_setup', params: body || {} }, undefined, 'wps'),
+    'POST /api/word/header-footer': async (body) => dispatch({ op: 'word_header_footer', params: body || {} }, undefined, 'wps'),
+    'GET /api/word/sections': async () => dispatch({ op: 'word_section_outline', params: {} }, undefined, 'wps'),
+    'POST /api/word/break': async (body) => dispatch({ op: 'word_break', params: body || {} }, undefined, 'wps'),
+    'POST /api/word/toc': async (body) => dispatch({ op: 'word_toc', params: body || {} }, undefined, 'wps'),
+    'POST /api/word/update-fields': async () => dispatch({ op: 'word_update_fields', params: {} }, undefined, 'wps'),
+    'POST /api/word/proofread': async (body) => dispatch({ op: 'word_proofread', params: body || {} }, undefined, 'wps'),
+    'POST /api/word/track-changes': async (body) => dispatch({ op: 'word_track_changes', params: body || {} }, undefined, 'wps'),
+    'POST /api/word/comments': async (body) => dispatch({ op: 'word_comments', params: body || {} }, undefined, 'wps'),
+    'POST /api/word/undo': async (body) => dispatch({ op: 'word_undo', params: body || {} }, undefined, 'wps'),
+    'GET /api/word/undo': async () => dispatch({ op: 'word_undo_list', params: {} }, undefined, 'wps'),
+    'POST /api/word/audit': async () => dispatch({ op: 'word_audit', params: {} }, undefined, 'wps'),
+
     /**
      * 加载项环境诊断。
      *
@@ -841,7 +1069,63 @@ const ROUTES = {
      * 面板里的 ES 模块是向本服务按需拉取的，改完代码必须刷新页面才生效。
      * 没有这个接口时，每次改完都得手动关掉任务窗格再点开。
      */
-    'POST /api/reload': async () => dispatch({ op: 'reload', params: {} }, 5000),
+    'POST /api/reload': async (body) => {
+        const host = body && body.host === 'wps' ? 'wps' : 'et'
+        return dispatch({ op: 'reload', params: {} }, 5000, host)
+    },
+
+    /** 停止本地服务（立停止闸门，确保看门狗不会复活）。 */
+    'POST /api/service/stop': async () => {
+        try {
+            if (!existsSync(LOG_DIR)) mkdirSync(LOG_DIR, { recursive: true })
+            writeFileSync(STOP_FLAG, new Date().toISOString(), 'utf8')
+        } catch { /* ignore */ }
+        const wd = readWatchdogStatus()
+        setTimeout(() => {
+            console.log('[service] Stopping by API request (stop flag written)')
+            try { activeHttpServer && activeHttpServer.close() } catch { /* ignore */ }
+            setTimeout(() => process.exit(0), 60).unref()
+        }, 80).unref()
+        return {
+            stopping: true,
+            pid: process.pid,
+            watchdogPid: wd.watchdogPid,
+            message: '服务正在停止，不会自动重启。重新启动请双击 start.bat。'
+        }
+    },
+
+    /** 重启本地服务：有看门狗时由看门狗自动拉起新实例，无看门狗时通过 launch.js 拉起。 */
+    'POST /api/service/restart': async () => {
+        try {
+            if (existsSync(STOP_FLAG)) unlinkSync(STOP_FLAG)
+        } catch { /* ignore */ }
+        const wd = readWatchdogStatus()
+        const mode = wd.watchdogAlive ? 'watchdog' : 'launch'
+        setTimeout(() => {
+            console.log(`[service] Restarting by API request (mode=${mode})`)
+            try { activeHttpServer && activeHttpServer.close() } catch { /* ignore */ }
+            if (!wd.watchdogAlive) {
+                try {
+                    const child = spawn(process.execPath, [join(__dirname, 'launch.js'), '--port', String(CONFIG.port)], {
+                        detached: true,
+                        stdio: 'ignore',
+                        windowsHide: true,
+                        cwd: PROJECT_ROOT
+                    })
+                    child.unref()
+                } catch (e) {
+                    console.warn('[service] launch.js fallback failed:', e?.message || e)
+                }
+            }
+            setTimeout(() => process.exit(0), 80).unref()
+        }, 80).unref()
+        return {
+            restarting: true,
+            pid: process.pid,
+            mode,
+            message: '服务正在重启，预计 1~3 秒内恢复。'
+        }
+    },
 
     /**
      * 批量操作：把多个步骤串成一次调用。
@@ -950,7 +1234,8 @@ const ROUTES = {
             if (!s) throw new Error(`会话不存在：${id}`)
             return s
         }
-        return { ...sessions.list(), info: sessionStoreInfo(DATA_DIR) }
+        const host = String(query?.host || '').toLowerCase()
+        return { ...sessions.list(host), info: sessionStoreInfo(DATA_DIR) }
     },
 
     /**
@@ -961,43 +1246,44 @@ const ROUTES = {
      * 面板不必再取一次列表。
      */
     'POST /api/sessions': async (body) => {
-        const { action, id, title, archived, session } = body || {}
+        const { action, id, title, archived, session, host } = body || {}
         const act = String(action || 'save').toLowerCase()
+        const h = String(host || session?.host || '').toLowerCase()
 
         if (act === 'save') {
             const payload = session || body?.data
             if (!payload || typeof payload !== 'object') throw new Error('缺少参数 session')
             const meta = sessions.save(payload)
-            return { saved: true, session: meta, list: sessions.list() }
+            return { saved: true, session: meta, list: sessions.list(h || meta.host) }
         }
 
         if (act === 'archive' || act === 'unarchive') {
             if (!id) throw new Error('缺少参数 id')
             const meta = sessions.archive(id, act === 'archive' ? true : !!archived)
-            return { archived: meta.archived, session: meta, list: sessions.list() }
+            return { archived: meta.archived, session: meta, list: sessions.list(h || meta.host) }
         }
 
         if (act === 'rename') {
             if (!id) throw new Error('缺少参数 id')
             if (!title) throw new Error('缺少参数 title')
             const meta = sessions.rename(id, title)
-            return { session: meta, list: sessions.list() }
+            return { session: meta, list: sessions.list(h || meta.host) }
         }
 
         if (act === 'delete') {
             if (!id) throw new Error('缺少参数 id')
             const out = sessions.remove(id)
-            return { ...out, list: sessions.list() }
+            return { ...out, list: sessions.list(h) }
         }
 
         if (act === 'active') {
-            const out = sessions.setActive(id || '')
-            return { ...out, list: sessions.list() }
+            const out = sessions.setActive(id || '', h)
+            return { ...out, list: sessions.list(h) }
         }
 
         if (act === 'purge-archived') {
-            const out = sessions.purgeArchived()
-            return { ...out, list: sessions.list() }
+            const out = sessions.purgeArchived(h)
+            return { ...out, list: sessions.list(h) }
         }
 
         throw new Error(`未知的会话操作：${act}（可用 save / archive / unarchive / rename / delete / active / purge-archived）`)
@@ -1013,19 +1299,19 @@ const ROUTES = {
             if (!cp) throw new Error(`存档不存在：${id}`)
             return cp
         }
-        return { ...checkpoints.list(query?.doc || ''), info: checkpointStoreInfo(DATA_DIR) }
+        return { ...checkpoints.list(query?.doc || '', query?.kind || ''), info: checkpointStoreInfo(DATA_DIR) }
     },
 
     /** 检查点写入入口（save / update / delete / clear）。 */
     'POST /api/checkpoints': async (body) => {
-        const { action, id, label, writes, pinned, doc, keepPinned, checkpoint } = body || {}
+        const { action, id, label, writes, pinned, doc, kind, keepPinned, checkpoint } = body || {}
         const act = String(action || 'save').toLowerCase()
 
         if (act === 'save') {
             const payload = checkpoint || body?.data
             if (!payload || typeof payload !== 'object') throw new Error('缺少参数 checkpoint')
             const meta = checkpoints.save(payload)
-            return { saved: true, checkpoint: meta, list: checkpoints.list(meta.doc || doc || '') }
+            return { saved: true, checkpoint: meta, list: checkpoints.list(meta.doc || doc || '', meta.kind || kind || '') }
         }
 
         if (act === 'update') {
@@ -1035,18 +1321,18 @@ const ROUTES = {
             if (writes !== undefined) patch.writes = writes
             if (pinned !== undefined) patch.pinned = pinned
             const meta = checkpoints.update(id, patch)
-            return { checkpoint: meta, list: checkpoints.list(meta.doc || doc || '') }
+            return { checkpoint: meta, list: checkpoints.list(meta.doc || doc || '', meta.kind || kind || '') }
         }
 
         if (act === 'delete') {
             if (!id) throw new Error('缺少参数 id')
             const out = checkpoints.remove(id)
-            return { ...out, list: checkpoints.list(doc || '') }
+            return { ...out, list: checkpoints.list(doc || '', kind || '') }
         }
 
         if (act === 'clear') {
-            const out = checkpoints.clear({ doc: doc || '', keepPinned: keepPinned !== false })
-            return { ...out, list: checkpoints.list(doc || '') }
+            const out = checkpoints.clear({ doc: doc || '', kind: kind || '', keepPinned: keepPinned !== false })
+            return { ...out, list: checkpoints.list(doc || '', kind || '') }
         }
 
         throw new Error(`未知的存档操作：${act}（可用 save / update / delete / clear）`)
@@ -1061,19 +1347,41 @@ const ROUTES = {
      *   `const res = await fetch(...)`，把 HTTP 响应对象遮蔽掉，
      *   随后对 fetch 的 Response 调 writeHead → TypeError → 每次都 400。
      */
-    'POST /llm/chat': async (body, _query, res) => {
-        const { baseUrl, apiKey, model, messages, tools, temperature, maxTokens, stream } = body || {}
+    'POST /llm/chat': async (body, _query, res, req) => {
+        const {
+            baseUrl, apiKey, model, messages, tools, temperature,
+            maxTokens, max_tokens, stream, reasoning_effort, enable_thinking, thinking
+        } = body || {}
         if (!baseUrl) throw new Error('缺少参数 baseUrl')
         if (!apiKey) throw new Error('缺少参数 apiKey')
         if (!Array.isArray(messages) || !messages.length) throw new Error('缺少参数 messages')
 
         const endpoint = `${String(baseUrl).replace(/\/+$/, '')}/chat/completions`
+        let parsedEndpoint
+        try {
+            parsedEndpoint = new URL(endpoint)
+        } catch {
+            throw new Error(`baseUrl 不是合法 URL：${String(baseUrl).slice(0, 120)}`)
+        }
+        if (parsedEndpoint.protocol !== 'http:' && parsedEndpoint.protocol !== 'https:') {
+            throw new Error(`不支持的 baseUrl 协议：${parsedEndpoint.protocol}（仅允许 http/https）`)
+        }
+
         const payload = {
             model: model || 'gpt-4o-mini',
             messages,
             temperature: temperature ?? 0.2,
-            max_tokens: maxTokens ?? 16384,
+            max_tokens: max_tokens ?? maxTokens ?? 16384,
             stream: !!stream
+        }
+        if (typeof reasoning_effort === 'string' && reasoning_effort.trim()) {
+            payload.reasoning_effort = reasoning_effort.trim()
+        }
+        if (typeof enable_thinking === 'boolean') {
+            payload.enable_thinking = enable_thinking
+        }
+        if (thinking && typeof thinking === 'object' && !Array.isArray(thinking)) {
+            payload.thinking = thinking
         }
         if (payload.stream && body.stream_options && typeof body.stream_options === 'object') {
             payload.stream_options = body.stream_options
@@ -1092,22 +1400,50 @@ const ROUTES = {
             'Content-Type': 'application/json',
             Authorization: `Bearer ${apiKey}`
         }
-        const opencodeHost = /(^|\.)opencode\.ai$/i.test((() => {
-            try { return new URL(endpoint).hostname } catch { return '' }
-        })())
+        const opencodeHost = /(^|\.)opencode\.ai$/i.test(parsedEndpoint.hostname)
         if (opencodeHost || body.session) {
             headers['x-opencode-session'] = String(body.session || '') || LLM_SESSION_ID
         }
 
-        const upstream = await fetch(endpoint, {
-            method: 'POST',
-            headers,
-            body: JSON.stringify(payload)
-        })
+        // 客户端断连（用户点「停止」/关闭面板）时立即中止上游 LLM 请求，不再后台白烧 token
+        const ac = new AbortController()
+        const onClientClose = () => {
+            if (!res.writableEnded) {
+                try { ac.abort() } catch { /* ignore */ }
+            }
+        }
+        if (req) req.on('close', onClientClose)
+        res.on('close', onClientClose)
+
+        let upstream
+        try {
+            upstream = await fetch(endpoint, {
+                method: 'POST',
+                headers,
+                body: JSON.stringify(payload),
+                signal: ac.signal
+            })
+        } catch (err) {
+            if (ac.signal.aborted) {
+                if (!res.writableEnded) res.end()
+                return { aborted: true }
+            }
+            throw err
+        }
 
         if (!upstream.ok) {
             const text = await upstream.text().catch(() => '')
-            throw new Error(`LLM 请求失败（${upstream.status}）：${text.slice(0, 500)}`)
+            if (!res.headersSent) {
+                res.writeHead(upstream.status, {
+                    'Content-Type': 'text/plain; charset=utf-8',
+                    'X-LLM-Proxy-Upstream': '1'
+                })
+                res.end(`LLM 请求失败（${upstream.status}）：${text.slice(0, 500)}`)
+                return { proxied: false, status: upstream.status }
+            }
+            const err = new Error(`LLM 请求失败（${upstream.status}）：${text.slice(0, 500)}`)
+            err.status = upstream.status
+            throw err
         }
 
         // 流式：上游 SSE 原样透传
@@ -1116,24 +1452,35 @@ const ROUTES = {
                 'Content-Type': 'text/event-stream; charset=utf-8',
                 'Cache-Control': 'no-cache',
                 Connection: 'keep-alive',
-                'X-Accel-Buffering': 'no'
+                'X-Accel-Buffering': 'no',
+                'X-LLM-Proxy-Upstream': '1'
             })
             const reader = upstream.body.getReader()
             try {
                 while (true) {
+                    if (ac.signal.aborted) {
+                        try { await reader.cancel() } catch { /* ignore */ }
+                        break
+                    }
                     const { value, done } = await reader.read()
                     if (done) break
-                    res.write(Buffer.from(value))
+                    if (!res.writableEnded) res.write(Buffer.from(value))
+                }
+            } catch (err) {
+                if (!ac.signal.aborted && !res.writableEnded) {
+                    try {
+                        res.write(`data: ${JSON.stringify({ error: `上游流式响应中断：${String(err?.message || err)}` })}\n\n`)
+                    } catch { /* ignore */ }
                 }
             } finally {
-                res.end()
+                if (!res.writableEnded) res.end()
             }
             return { streamed: true }
         }
 
         // 非流式：上游 JSON 原样返回
         const data = await upstream.json()
-        sendJson(res, 200, data)
+        if (!res.writableEnded) sendJson(res, 200, data)
         return { proxied: true }
     }
 }
@@ -1218,8 +1565,16 @@ async function handleRequest(req, res) {
     const pathname = url.pathname.replace(/\/+$/, '') || '/'
     const key = `${req.method} ${pathname}`
 
-    // CORS（本地调试方便）
-    res.setHeader('Access-Control-Allow-Origin', '*')
+    // CORS 严格白名单：仅允许本机 localhost / 127.0.0.1 及 WPS 加载项来源，拒绝任意外部网页跨站窃取 Key 或改表
+    const origin = req.headers.origin || ''
+    if (origin && !isAllowedOrigin(origin)) {
+        sendJson(res, 403, { ok: false, error: `禁止跨站来源访问本地 WPS 服务：${origin}` })
+        return
+    }
+    if (origin) {
+        res.setHeader('Access-Control-Allow-Origin', origin)
+        res.setHeader('Vary', 'Origin')
+    }
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Agent-Token')
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
 
@@ -1259,7 +1614,7 @@ async function handleRequest(req, res) {
 
         // 流式接口（如 LLM 代理）自行写入响应
         if (STREAM_ROUTES.has(key)) {
-            await handler(body, query, res)
+            await handler(body, query, res, req)
             return
         }
 
@@ -1301,13 +1656,14 @@ export function startServer(opt = {}) {
     const writePid = opt.pidFile !== false && process.env.WPS_AGENT_NO_PID !== '1'
 
     const server = http.createServer(handleRequest)
+    activeHttpServer = server
     const wss = new WebSocketServer({ server, path: '/bridge' })
 
     wss.on('connection', (ws, req) => {
+        const reqUrl = new URL(req.url, 'http://localhost')
         // 校验 token（若配置了）
         if (CONFIG.token) {
-            const url = new URL(req.url, 'http://localhost')
-            const t = url.searchParams.get('token')
+            const t = reqUrl.searchParams.get('token')
             const h = req.headers['authorization'] || ''
             const bearer = h.startsWith('Bearer ') ? h.slice(7) : ''
             if (t !== CONFIG.token && bearer !== CONFIG.token) {
@@ -1316,10 +1672,14 @@ export function startServer(opt = {}) {
             }
         }
 
+        const qApp = reqUrl.searchParams.get('appType')
+        const initKind = qApp === 'wps' ? 'wps' : (qApp === 'et' ? 'et' : 'et')
         clients.add(ws)
+        ws._appType = initKind
         const cid = randomUUID().slice(0, 8)
-        clientState.set(cid, { id: cid, connectedAt: Date.now(), busy: false })
-        console.log(`[bridge] Addon connected: ${cid} (${clients.size} total)`)
+        ws._cid = cid
+        clientState.set(cid, { id: cid, appType: initKind, connectedAt: Date.now(), busy: false })
+        console.log(`[bridge] Addon connected: ${cid} (${initKind}, ${clients.size} total)`)
 
         ws.on('message', (raw) => {
             let msg
@@ -1335,24 +1695,31 @@ export function startServer(opt = {}) {
                 if (msg.error) p.reject(new Error(msg.error))
                 else p.resolve(msg.result)
             } else if (msg.type === 'hello') {
+                const kind = msg.appType === 'wps' ? 'wps' : 'et'
+                ws._appType = kind
                 const st = clientState.get(cid)
                 if (st) {
+                    st.appType = kind
                     st.document = msg.document
-                    st.sheets = msg.sheets
+                    if (msg.sheets !== undefined) st.sheets = msg.sheets
+                    if (msg.paragraphs !== undefined) st.paragraphs = msg.paragraphs
                 }
             }
         })
 
         ws.on('close', () => {
+            const kind = ws._appType || 'et'
             clients.delete(ws)
             clientState.delete(cid)
-            console.log(`[bridge] Addon disconnected: ${cid} (${clients.size} left)`)
-            // 断开时让所有等待中的请求失败，而不是干等超时
-            for (const [, p] of pending) {
-                clearTimeout(p.timer)
-                p.reject(new Error('加载项连接已断开'))
+            console.log(`[bridge] Addon disconnected: ${cid} (${kind}, ${clients.size} left)`)
+            // 立即拒绝所有正在该断连客户端上执行的 in-flight 请求，不必干等 15s/60s 超时
+            for (const [id, p] of pending) {
+                if (p.ws === ws || ((p.targetApp || 'et') === kind && clientsFor(kind).length === 0)) {
+                    clearTimeout(p.timer)
+                    pending.delete(id)
+                    p.reject(new Error('加载项连接已断开'))
+                }
             }
-            pending.clear()
         })
 
         ws.on('error', () => { /* close 事件会处理清理 */ })
@@ -1365,21 +1732,24 @@ export function startServer(opt = {}) {
      * 日志里连一行错误都没有，排查时只能靠猜。这里改成记日志后继续跑：
      * 单个请求出错不该带走整个服务；真卡死了还有 watchdog 兜底重启。
      */
-    process.on('uncaughtException', (err) => {
-        console.error(`[fatal] uncaughtException: ${err?.stack || err}`)
-    })
-    process.on('unhandledRejection', (reason) => {
-        console.error(`[fatal] unhandledRejection: ${reason?.stack || reason}`)
-    })
-    process.on('exit', (code) => {
-        console.log(`[server] exiting, code=${code}, uptime=${Math.round(process.uptime())}s`)
-    })
-    for (const sig of ['SIGTERM', 'SIGINT']) {
-        process.on(sig, () => {
-            console.log(`[server] received ${sig}, shutting down`)
-            server.close(() => process.exit(0))
-            setTimeout(() => process.exit(0), 500)
+    const installProcessHandlers = opt.handleProcessEvents !== false && opt.pidFile !== false
+    if (installProcessHandlers) {
+        process.on('uncaughtException', (err) => {
+            console.error(`[fatal] uncaughtException: ${err?.stack || err}`)
         })
+        process.on('unhandledRejection', (reason) => {
+            console.error(`[fatal] unhandledRejection: ${reason?.stack || reason}`)
+        })
+        process.on('exit', (code) => {
+            console.log(`[server] exiting, code=${code}, uptime=${Math.round(process.uptime())}s`)
+        })
+        for (const sig of ['SIGTERM', 'SIGINT']) {
+            process.on(sig, () => {
+                console.log(`[server] received ${sig}, shutting down`)
+                server.close(() => process.exit(0))
+                setTimeout(() => process.exit(0), 500)
+            })
+        }
     }
 
     /**
@@ -1476,7 +1846,9 @@ export function startServer(opt = {}) {
         }
     }
 
-    setInterval(ensureGuardian, 20000).unref()
+    if (installProcessHandlers) {
+        setInterval(ensureGuardian, 20000).unref()
+    }
 
     /**
      * 端口被占时要「安静地退出」，而不是反复重启。

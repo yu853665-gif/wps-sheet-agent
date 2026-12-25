@@ -10,20 +10,11 @@
  *   不能依附在这么脆的地方。
  */
 
-import { serviceBase, loadConfig } from './config.js'
+import { serviceBase } from './config.js'
+import { serviceRequest } from './http-client.js'
 
 /** 单次请求超时（毫秒）。服务没起时不要让人干等。 */
 const TIMEOUT = 8000
-
-/** 鉴权头：会话接口本身免鉴权，但配置了 token 时带上更一致。 */
-function headers() {
-    const h = { 'Content-Type': 'application/json' }
-    try {
-        const t = loadConfig().api?.token
-        if (t) h.Authorization = `Bearer ${t}`
-    } catch { /* ignore */ }
-    return h
-}
 
 /** 服务是否可用（同源才能连）。 */
 export function sessionsAvailable() {
@@ -35,36 +26,21 @@ export function sessionsAvailable() {
  * @param {string} path
  * @param {object} [opt]
  */
-async function request(path, opt = {}) {
-    const base = serviceBase()
-    if (!base) throw new Error('本地服务未连接，会话无法保存')
-
-    const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null
-    const timer = ctrl ? setTimeout(() => ctrl.abort(), TIMEOUT) : null
-    try {
-        const res = await fetch(`${base}${path}`, {
-            ...opt,
-            headers: { ...headers(), ...(opt.headers || {}) },
-            signal: ctrl ? ctrl.signal : undefined
-        })
-        const text = await res.text()
-        let body = null
-        try { body = text ? JSON.parse(text) : null } catch { body = null }
-        if (!res.ok || (body && body.ok === false)) {
-            throw new Error((body && body.error) || `HTTP ${res.status}`)
-        }
-        return body && body.result !== undefined ? body.result : body
-    } finally {
-        if (timer) clearTimeout(timer)
-    }
+function request(path, opt = {}) {
+    return serviceRequest(path, {
+        ...opt,
+        timeout: TIMEOUT,
+        unavailableMessage: '本地服务未连接，会话无法保存'
+    })
 }
 
 /**
  * 会话列表。
  * @returns {Promise<{activeId:string, sessions:Array, archived:Array, total:number}>}
  */
-export async function fetchSessionList() {
-    const out = await request('/api/sessions')
+export async function fetchSessionList(host = '') {
+    const q = host === 'word' || host === 'sheet' ? `?host=${host}` : ''
+    const out = await request(`/api/sessions${q}`)
     return {
         activeId: out?.activeId || '',
         sessions: Array.isArray(out?.sessions) ? out.sessions : [],
@@ -99,42 +75,42 @@ export async function saveSession(session) {
  * @param {string} id
  * @param {boolean} archived
  */
-export async function archiveSession(id, archived = true) {
+export async function archiveSession(id, archived = true, host = '') {
     return await request('/api/sessions', {
         method: 'POST',
-        body: JSON.stringify({ action: archived ? 'archive' : 'unarchive', id })
+        body: JSON.stringify({ action: archived ? 'archive' : 'unarchive', id, ...(host ? { host } : {}) })
     })
 }
 
 /** 重命名。 */
-export async function renameSession(id, title) {
+export async function renameSession(id, title, host = '') {
     return await request('/api/sessions', {
         method: 'POST',
-        body: JSON.stringify({ action: 'rename', id, title })
+        body: JSON.stringify({ action: 'rename', id, title, ...(host ? { host } : {}) })
     })
 }
 
 /** 删除。 */
-export async function deleteSession(id) {
+export async function deleteSession(id, host = '') {
     return await request('/api/sessions', {
         method: 'POST',
-        body: JSON.stringify({ action: 'delete', id })
+        body: JSON.stringify({ action: 'delete', id, ...(host ? { host } : {}) })
     })
 }
 
 /** 记住当前打开的会话。 */
-export async function setActiveSession(id) {
+export async function setActiveSession(id, host = '') {
     return await request('/api/sessions', {
         method: 'POST',
-        body: JSON.stringify({ action: 'active', id: id || '' })
+        body: JSON.stringify({ action: 'active', id: id || '', ...(host ? { host } : {}) })
     })
 }
 
 /** 清空全部已归档（用户显式点「清空归档」时才调用）。 */
-export async function purgeArchivedSessions() {
+export async function purgeArchivedSessions(host = '') {
     return await request('/api/sessions', {
         method: 'POST',
-        body: JSON.stringify({ action: 'purge-archived' })
+        body: JSON.stringify({ action: 'purge-archived', ...(host ? { host } : {}) })
     })
 }
 
@@ -177,6 +153,7 @@ export function createSession(opt = {}) {
     const now = new Date().toISOString()
     return {
         id: newSessionId(),
+        host: opt.host === 'word' ? 'word' : 'sheet',
         title: opt.title || '新会话',
         // 标题还是自动的：第一条用户消息会把它替换掉
         titleAuto: !opt.title,

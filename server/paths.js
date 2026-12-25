@@ -42,6 +42,12 @@ export const PID_FILE = join(LOG_DIR, 'agent-server.pid')
 /** 看门狗自己的 PID（daemon/install-task 据此结束整棵进程树）。 */
 export const SUP_PID_FILE = join(LOG_DIR, 'agent-watchdog.pid')
 
+/** 看门狗单实例互斥锁（防止并发启动产生多个 watchdog）。 */
+export const LOCK_FILE = join(LOG_DIR, 'agent-watchdog.lock')
+
+/** 启动/重启操作互斥锁（防止连续双击 start.bat 并发起多份服务）。 */
+export const START_LOCK_FILE = join(LOG_DIR, 'agent-start.lock')
+
 /** 「用户主动停止」的闸门：存在时 watchdog 不再拉起任何东西。 */
 export const STOP_FLAG = join(LOG_DIR, 'agent-stopped.flag')
 

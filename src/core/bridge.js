@@ -6,6 +6,7 @@
  */
 
 import sheetApi from './sheet.js'
+import { createToolRunner } from './tools.js'
 
 /** 默认服务端地址（file:// 场景下的回落值）。 */
 export const DEFAULT_SERVER = 'ws://127.0.0.1:8787/bridge'
@@ -41,6 +42,8 @@ export class BridgeClient {
         // 未显式指定时按当前页面来源推断，同源部署可免配置
         this.url = resolveBridgeUrl(opt.url)
         this.token = opt.token || ''
+        this.appType = opt.appType === 'wps' ? 'wps' : 'et'
+        this.wordApi = opt.wordApi || null
         this.ws = null
         this.connected = false
         this.retry = 0
@@ -54,9 +57,12 @@ export class BridgeClient {
         if (this.ws && (this.ws.readyState === 0 || this.ws.readyState === 1)) return
 
         let url = this.url
-        if (this.token) {
+        const qs = []
+        if (this.token) qs.push(`token=${encodeURIComponent(this.token)}`)
+        if (this.appType) qs.push(`appType=${encodeURIComponent(this.appType)}`)
+        if (qs.length) {
             const sep = url.includes('?') ? '&' : '?'
-            url = `${url}${sep}token=${encodeURIComponent(this.token)}`
+            url = `${url}${sep}${qs.join('&')}`
         }
         /*
          * 把 HTTP 基地址交给 blocks.js：localStorage 在 WPS 的 CEF 里可能
@@ -148,10 +154,15 @@ export class BridgeClient {
     /** 上报当前文档状态。 */
     sendHello() {
         try {
+            if (this.appType === 'wps' && this.wordApi) {
+                const info = this.wordApi.docInfo({ fast: true })
+                this.send({ type: 'hello', appType: 'wps', document: info.name, paragraphs: info.paragraphs })
+                return
+            }
             const info = sheetApi.workbookInfo()
-            this.send({ type: 'hello', document: info.name, sheets: info.sheets })
+            this.send({ type: 'hello', appType: 'et', document: info.name, sheets: info.sheets })
         } catch {
-            this.send({ type: 'hello', document: null, sheets: [] })
+            this.send({ type: 'hello', appType: this.appType, document: null, sheets: [] })
         }
     }
 
@@ -177,17 +188,26 @@ export class BridgeClient {
     registerSheetOps() {
         this.on('read', (p) => sheetApi.read(sheetApi.attachBook(p.address, p.book), {
             formula: !!p.formula, maxRows: p.maxRows, verify: !!p.verify,
-            offset: p.offset, visibleOnly: p.visibleOnly
+            offset: p.offset, visibleOnly: p.visibleOnly,
+            ...(p.header !== undefined ? { header: p.header } : {}),
+            ...(p.where ? { where: p.where } : {})
         }))
-        this.on('write', (p) => sheetApi.write(sheetApi.attachBook(p.address, p.book), p.value, {
-            formula: !!p.formula, asText: !!p.asText, createSheet: !!p.createSheet,
-            book: p.book,
-            sheets: Array.isArray(p.sheets) && p.sheets.length ? p.sheets : undefined,
-            values: p.values && typeof p.values === 'object' && !Array.isArray(p.values) ? p.values : undefined,
-            verify: !!p.verify
-        }))
-        this.on('set_formula', (p) => sheetApi.write(p.address, p.formula, { formula: true }))
-        this.on('fill_formula', (p) => sheetApi.fillFormula(p.address, p.template))
+        this.on('write', (p) => {
+            const broadcasting = Array.isArray(p.sheets) && p.sheets.length > 0
+            return sheetApi.write(
+                broadcasting ? p.address : sheetApi.attachBook(p.address, p.book),
+                p.value,
+                {
+                    formula: !!p.formula, asText: !!p.asText, createSheet: !!p.createSheet,
+                    book: p.book,
+                    sheets: broadcasting ? p.sheets : undefined,
+                    values: p.values && typeof p.values === 'object' && !Array.isArray(p.values) ? p.values : undefined,
+                    verify: !!p.verify
+                }
+            )
+        })
+        this.on('set_formula', (p) => sheetApi.write(sheetApi.attachBook(p.address, p.book), p.formula, { formula: true }))
+        this.on('fill_formula', (p) => sheetApi.fillFormula(sheetApi.attachBook(p.address, p.book), p.template, { anchor: p.anchor }))
         this.on('fill_series', (p) => sheetApi.fillSeries(p.address, { start: p.start, step: p.step, direction: p.direction }))
         this.on('paste_values', (p) => sheetApi.pasteValues(p.address, {
             to: p.to, createSheet: !!p.createSheet, backup: p.backup === false ? false : undefined
@@ -210,7 +230,13 @@ export class BridgeClient {
         this.on('manage_sheet', (p) => sheetApi.manageSheet(p.action || 'list', p.name, p.newName, {
             activate: !!p.activate,
             backup: p.backup === false ? false : undefined,
-            confirm: p.confirm === true
+            confirm: p.confirm === true,
+            ...(p.book ? { book: p.book } : {})
+        }))
+        this.on('manage_workbook', (p) => sheetApi.manageWorkbook(p.action || 'list', {
+            name: p.name,
+            save: p.save === true,
+            allowActive: p.allowActive === true
         }))
         this.on('recalculate', (p) => sheetApi.recalculate(!!p.full))
         // 选区：preview=true 时才读内容（面板发送时用），只问地址时不要读值
@@ -242,10 +268,12 @@ export class BridgeClient {
          * 把同一份实现挂到 op 上，两条路共用一套代码，不会算出两个答案。
          */
         this.on('group_summary', (p) => sheetApi.groupSummary(
-            Array.isArray(p.addresses) && p.addresses.length ? p.addresses : p.address,
+            Array.isArray(p.addresses) && p.addresses.length
+                ? p.addresses.map((ad) => sheetApi.attachBook(ad, p.book))
+                : sheetApi.attachBook(p.address, p.book),
             {
                 groupBy: p.groupBy, aggs: p.aggs, sortBy: p.sortBy, sortDir: p.sortDir, topN: p.topN,
-                header: p.header, exclude: p.exclude, asTable: p.asTable !== false
+                header: p.header, exclude: p.exclude, where: p.where, asTable: p.asTable !== false
             }
         ))
         this.on('coerce_numbers', (p) => sheetApi.coerceNumbers(p.address, { backup: p.backup === false ? false : undefined }))
@@ -263,16 +291,41 @@ export class BridgeClient {
             action: p.action, axis: p.axis, count: p.count,
             backup: p.backup === false ? false : undefined
         }))
-        this.on('filter_to_sheet', (p) => sheetApi.filterToSheet(p.source || p.address, {
-            filter: p.filter, target: p.target, columns: p.columns,
-            header: p.header, createSheet: p.createSheet !== false,
-            backup: p.backup === false ? false : undefined
-        }))
+        this.on('filter_to_sheet', (p) => {
+            const isMulti = Array.isArray(p.sources) && p.sources.length > 0
+            const srcArg = isMulti
+                ? p.sources.map((s) => sheetApi.attachBook(s, p.book))
+                : sheetApi.attachBook(p.source || p.address, p.book)
+            return sheetApi.filterToSheet(srcArg, {
+                ...(isMulti ? { sources: srcArg } : {}),
+                filter: p.filter, where: p.where, target: p.target, targetBook: p.targetBook, columns: p.columns,
+                header: p.header, createSheet: p.createSheet !== false,
+                backup: p.backup === false ? false : undefined,
+                ...(p.dedupeBy ? { dedupeBy: p.dedupeBy } : {}),
+                ...(p.sourceColumn ? { sourceColumn: p.sourceColumn } : {}),
+                ...(p.splitBy ? { splitBy: p.splitBy } : {}),
+                ...(p.linkMode ? { linkMode: p.linkMode } : {}),
+                ...(p.overwrite !== undefined ? { overwrite: p.overwrite } : {}),
+                ...(p.maxSheets !== undefined ? { maxSheets: p.maxSheets } : {}),
+                ...(p.book ? { book: p.book } : {}),
+                ...(p.style !== undefined ? { style: p.style } : {}),
+                ...(p.autoStyle !== undefined ? { autoStyle: p.autoStyle } : {}),
+                ...(p.sortGroups !== undefined ? { sortGroups: p.sortGroups } : {}),
+                ...(p.blankLabel !== undefined ? { blankLabel: p.blankLabel } : {}),
+                ...(p.headroomRows !== undefined ? { headroomRows: p.headroomRows } : {}),
+                ...(p.fallbackStatic !== undefined ? { fallbackStatic: p.fallbackStatic } : {})
+            })
+        })
+        this.on('batch_tx', (p) => createToolRunner(sheetApi).batch(p || {}))
         this.on('copy', (p) => sheetApi.copyRange(p.from, p.to, {
             onlyValues: !!p.onlyValues, createSheet: !!p.createSheet
         }))
         this.on('autofit', (p) => sheetApi.autoFit(p.address, { axis: p.axis }))
         this.on('freeze', (p) => sheetApi.freezePanes(p.target || 'row', p.sheet))
+        this.on('manage_chart', (p) => sheetApi.manageChart(p))
+        this.on('manage_image', (p) => sheetApi.manageImage(p))
+        this.on('create_pivot', (p) => sheetApi.createPivot(p.address, p))
+        this.on('link_formulas', (p) => sheetApi.linkFormulas(p || {}))
 
         // 诊断：真机上「为什么慢 / 为什么弹框」只能靠在这里量，
         // 服务端日志看不到 WPS 对象模型的能力差异。
@@ -281,6 +334,60 @@ export class BridgeClient {
         // 重新载入面板页面。
         // 加载项里的模块是从本地服务按需拉取的 ES 模块，改完代码要刷新才生效；
         // 没有这个开关就只能手动关掉任务窗格再打开。
+        this.on('reload', () => {
+            setTimeout(() => {
+                try { location.reload() } catch { /* ignore */ }
+            }, 120)
+            return { reloading: true }
+        })
+    }
+
+    /** 注册全部 WPS 文字（Word）操作。 */
+    registerWordOps(wordApi) {
+        this.wordApi = wordApi
+        this.appType = 'wps'
+        this.on('word_info', () => wordApi.docInfo())
+        this.on('word_context', () => ({ context: wordApi.context() }))
+        this.on('word_selection', () => wordApi.selectionSnapshot())
+        this.on('word_read', (p) => wordApi.readDoc(p))
+        this.on('word_read_range', (p) => wordApi.readRange(p))
+        this.on('word_search', (p) => wordApi.searchDoc(p))
+        this.on('word_find_positions', (p) => wordApi.findPositions(p))
+        this.on('word_manage_doc', (p) => wordApi.manageDoc(p))
+        this.on('word_insert', (p) => wordApi.insertText(p))
+        this.on('word_replace_para', (p) => wordApi.replaceParagraph(p))
+        this.on('word_replace_range', (p) => wordApi.replaceRange(p))
+        this.on('word_replace', (p) => wordApi.replaceDocText(p))
+        this.on('word_delete_para', (p) => wordApi.deleteParagraphs(p))
+        this.on('word_heading', (p) => wordApi.insertHeading(p))
+        this.on('word_smart_fill', (p) => wordApi.smartFillField(p))
+        this.on('word_lists', (p) => wordApi.manageLists(p))
+        this.on('word_table_read', (p) => wordApi.readWordTable(p))
+        this.on('word_table_insert', (p) => wordApi.insertWordTable(p))
+        this.on('word_table_manage', (p) => wordApi.manageWordTable(p))
+        this.on('word_bookmarks', (p) => wordApi.manageBookmarks(p))
+        this.on('word_image', (p) => wordApi.insertImage(p))
+        this.on('word_hyperlinks', (p) => wordApi.manageHyperlinks(p))
+        this.on('word_notes', (p) => wordApi.manageNotes(p))
+        this.on('word_captions', (p) => wordApi.manageCaptions(p))
+        this.on('word_format', (p) => wordApi.formatParagraphs(p))
+        this.on('word_format_text', (p) => wordApi.formatTextRange(p))
+        this.on('word_copy_format', (p) => wordApi.copyFormat(p))
+        this.on('word_preset', (p) => wordApi.applyDocPreset(p))
+        this.on('word_thesis', (p) => wordApi.formatThesis(p))
+        this.on('word_thesis_analyze', () => wordApi.analyzeThesisStructure())
+        this.on('word_page_setup', (p) => wordApi.setPageSetup(p))
+        this.on('word_header_footer', (p) => wordApi.manageHeaderFooter(p))
+        this.on('word_section_outline', () => wordApi.getSectionOutline())
+        this.on('word_break', (p) => wordApi.insertBreak(p))
+        this.on('word_toc', (p) => wordApi.insertToc(p))
+        this.on('word_update_fields', () => wordApi.updateFields())
+        this.on('word_proofread', (p) => wordApi.proofreadDoc(p))
+        this.on('word_track_changes', (p) => wordApi.trackChanges(p))
+        this.on('word_comments', (p) => wordApi.manageComments(p))
+        this.on('word_undo', (p) => wordApi.undoDoc(p))
+        this.on('word_undo_list', () => wordApi.listUndo())
+        this.on('word_audit', () => wordApi.auditDoc())
         this.on('reload', () => {
             setTimeout(() => {
                 try { location.reload() } catch { /* ignore */ }
@@ -366,7 +473,7 @@ function probe() {
             active: wb ? String(wb.ActiveSheet.Name) : '',
             hasActiveWindow: !!(sheetApi.app().ActiveWindow),
             sheetActivate: typeof ws.Activate === 'function',
-            cellsClear: typeof ws.Cells.Clear === 'function',
+            cellsClear: typeof ws.Cells?.Clear === 'function',
             displayAlertsType: typeof sheetApi.app().DisplayAlerts
         }
     } catch (e) {

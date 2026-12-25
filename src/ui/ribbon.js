@@ -17,6 +17,13 @@ function getUrlPath() {
     return i > 0 ? e.substring(0, i) : e
 }
 
+/** 判断当前运行宿主是否为 WPS 文字（Word）。 */
+function isWordApp(app) {
+    if (!app) return false
+    if (app.__hostType === 'wps') return true
+    return app.ActiveDocument !== undefined || (app.Documents !== undefined && app.ActiveWorkbook === undefined)
+}
+
 /**
  * 加载项初始化。
  *
@@ -157,11 +164,11 @@ async function autoOpenPane(reason) {
             }
         } catch { /* ignore */ }
 
-        // 等文档：没有文档就不弹（面板离开文档没有意义）
+        // 等文档：没有文档就不弹（表格或 Word 任一有活动文档即可）
         const deadline = Date.now() + AUTO_OPEN_WAIT
         for (;;) {
             let hasDoc = false
-            try { hasDoc = !!app.ActiveWorkbook } catch { hasDoc = false }
+            try { hasDoc = !!(app.ActiveWorkbook || app.ActiveDocument) } catch { hasDoc = false }
             if (hasDoc) break
             if (Date.now() > deadline) {
                 reportAddon(`等待文档超时，放弃自动打开面板（${reason}）`)
@@ -259,7 +266,10 @@ function toggleAgentPane() {
     const app = window.Application
     const store = app.PluginStorage
     let tsId = store.getItem('agent_taskpane_id')
-    let pane = tsId ? app.GetTaskPane(tsId) : null
+    let pane = null
+    if (tsId) {
+        try { pane = app.GetTaskPane(tsId) } catch { pane = null }
+    }
     if (!pane) {
         pane = app.CreateTaskPane(getUrlPath() + '/src/ui/taskpane.html')
         if (!pane || !pane.ID) return
@@ -358,10 +368,16 @@ function showApiStatus() {
     const app = window.Application
     const url = app.PluginStorage.getItem('agent_api_url') || 'ws://127.0.0.1:8787/bridge'
     const status = app.PluginStorage.getItem('agent_bridge_status') || '未连接'
+    const inWord = isWordApp(app)
 
-    const doc = app.ActiveWorkbook
-    let docInfo = '当前没有打开的表格文档'
-    if (doc) {
+    let docInfo = inWord ? '当前没有打开的 Word 文档' : '当前没有打开的表格文档'
+    if (inWord && app.ActiveDocument) {
+        const d = app.ActiveDocument
+        let paras = 0
+        try { paras = Number(d.Paragraphs?.Count) || 0 } catch { paras = 0 }
+        docInfo = `文档：${d.Name}\n段落数：${paras}`
+    } else if (!inWord && app.ActiveWorkbook) {
+        const doc = app.ActiveWorkbook
         let sheets = []
         try {
             const n = doc.Sheets.Count
@@ -371,7 +387,7 @@ function showApiStatus() {
     }
 
     alert(
-        `WPS 表格 Agent\n\n` +
+        `${inWord ? 'WPS 文档 Agent' : 'WPS 表格 Agent'}\n\n` +
         `API 服务：${url}\n` +
         `桥接状态：${status}\n\n` +
         `${docInfo}\n\n` +
@@ -393,14 +409,17 @@ function GetImage(control) {
 function OnGetEnabled(control) {
     switch (control.Id) {
         case 'btnApplyFormula':
-            return !!window.Application.ActiveWorkbook
+            return !isWordApp(window.Application) && !!window.Application.ActiveWorkbook
         default:
             return true
     }
 }
 
-/** 按钮可见性。 */
-function OnGetVisible() {
+/** 按钮可见性：Word 宿主下隐藏表格专属的「应用公式」按钮。 */
+function OnGetVisible(control) {
+    if (control && control.Id === 'btnApplyFormula' && isWordApp(window.Application)) {
+        return false
+    }
     return true
 }
 
@@ -408,7 +427,8 @@ function OnGetVisible() {
 function OnGetLabel(control) {
     if (control.Id === 'btnToggleAgent') {
         const open = window.Application.PluginStorage.getItem('agent_panel_open')
-        return open ? '关闭 Agent 面板' : '打开 Agent 面板'
+        const isOpen = open === true || open === 'true' || open === '1'
+        return isOpen ? '关闭 Agent 面板' : '打开 Agent 面板'
     }
     if (control.Id === 'btnApplyFormula') {
         // 有选区时提示写入目标区域

@@ -5,14 +5,15 @@
  * 确保「思考 → 叙述 → 工具过程 → 终轮回复」无论在实时流式输出、用户中断，
  * 还是会话落盘重渲染后都能保持严格一致的顺序与完整性。
  */
-import { mdRender } from './md.js'
+import { mdRender, sanitizeSavedHtml } from './md.js'
 import { traceMetaText, traceSealedOpen, traceTitle, traceDotClass } from './trace.js'
 import { esc, fmtMs } from './metrics-ui.js'
 
 const MD_LIVE_MAX = 6000
 const THINK_LIVE_CHARS = 8000
 const THINK_DOM_LIMIT = 60000
-const THINK_KEEP_CHARS = 240000
+const THINK_KEEP_CHARS = 60000
+const THINK_FLUSH_MS = 100
 
 export function createTimeline(ctx) {
     const {
@@ -26,6 +27,7 @@ export function createTimeline(ctx) {
         touchSession,
         restoreHtml,
         attachMetricsBar,
+        attachFactCard,
         autoScroll,
         scheduleScroll,
         bindFollow,
@@ -59,6 +61,7 @@ export function createTimeline(ctx) {
     let thinkChars = 0
     let thinkBuf = ''
     let thinkRaf = 0
+    let thinkFlushTimer = 0
     let thinkFull = ''
 
     let traceGroup = null
@@ -265,7 +268,10 @@ export function createTimeline(ctx) {
 
     function scheduleStreamPaint() {
         if (streamPaintTimer) return
-        const wait = Math.max(0, 280 - (Date.now() - streamPaintAt))
+        // 按正文长度自适应节流：长回复减少 mdRender + innerHTML 全量重排频率，收尾时再一次精排
+        const len = streamText.length
+        const interval = len > 4000 ? 850 : (len > 1500 ? 520 : 240)
+        const wait = Math.max(0, interval - (Date.now() - streamPaintAt))
         streamPaintTimer = setTimeout(() => {
             streamPaintTimer = null
             paintStream()
@@ -292,8 +298,8 @@ export function createTimeline(ctx) {
             scheduleStreamPaint()
         }
 
-        // 中途存档只存纯文本；排版在收尾时统一做
-        if (Date.now() - streamSavedAt > 400) {
+        // 中途存档降低频率（1.5s），避免流式期间反复 esc 全文 + 触发主线程写盘
+        if (streamText.length <= 20000 && Date.now() - streamSavedAt > 1500) {
             streamSavedAt = Date.now()
             syncSaved(streamBubble, esc(streamText))
         }
@@ -378,20 +384,27 @@ export function createTimeline(ctx) {
         const wrap = ensureThinkBlock(thinkMeta.round, thinkMeta.phase)
         if (!wrap || !thinkBodyNode) return
         thinkChars += delta.length
-        if (thinkFull.length < THINK_KEEP_CHARS) thinkFull += delta
+        if (thinkFull.length < THINK_KEEP_CHARS) {
+            const room = THINK_KEEP_CHARS - thinkFull.length
+            thinkFull += delta.length > room ? delta.slice(0, room) : delta
+        }
         thinkBuf += delta
-        if (thinkRaf) return
-        thinkRaf = requestAnimationFrame(() => {
-            thinkRaf = 0
-            if (!thinkBuf || !thinkBodyNode) return
-            thinkBodyNode.appendData(thinkBuf)
-            thinkBuf = ''
-            const over = thinkBodyNode.length - THINK_LIVE_CHARS
-            if (over > 0) thinkBodyNode.deleteData(0, over)
-            scrollFollow(thinkBodyEl)
-            if (traceGroup && traceGroup.body) scrollFollow(traceGroup.body)
-            scheduleScroll()
-        })
+        if (thinkFlushTimer || thinkRaf) return
+        // 节流到 ~10fps 后合并进单帧 rAF，避免 60fps 反复触发 scrollHeight 同步重排
+        thinkFlushTimer = setTimeout(() => {
+            thinkFlushTimer = 0
+            thinkRaf = requestAnimationFrame(() => {
+                thinkRaf = 0
+                if (!thinkBuf || !thinkBodyNode) return
+                thinkBodyNode.appendData(thinkBuf)
+                thinkBuf = ''
+                const over = thinkBodyNode.length - THINK_LIVE_CHARS
+                if (over > 0) thinkBodyNode.deleteData(0, over)
+                scrollFollow(thinkBodyEl)
+                if (traceGroup && traceGroup.body) scrollFollow(traceGroup.body)
+                scheduleScroll()
+            })
+        }, THINK_FLUSH_MS)
     }
 
     function fillThinkBody(details) {
@@ -419,9 +432,9 @@ export function createTimeline(ctx) {
     function endThinking() {
         clearInterval(thinkTimer)
         thinkTimer = null
+        if (thinkFlushTimer) { clearTimeout(thinkFlushTimer); thinkFlushTimer = 0 }
         if (thinkRaf) { cancelAnimationFrame(thinkRaf); thinkRaf = 0 }
         if (thinkBuf) {
-            if (thinkFull.length < THINK_KEEP_CHARS) thinkFull += thinkBuf
             if (thinkBodyNode) thinkBodyNode.appendData(thinkBuf)
             const over = thinkBodyNode ? thinkBodyNode.length - THINK_LIVE_CHARS : 0
             if (thinkBodyNode && over > 0) thinkBodyNode.deleteData(0, over)
@@ -509,6 +522,8 @@ export function createTimeline(ctx) {
     }
 
     function beginProcess(name, args, _round, id) {
+        // 进入工具阶段后重置 textRendered：避免第 1 轮先流式说了过渡话、后面触发熔断/轮次上限时终轮 res.reply 被吞掉
+        textRendered = false
         const wrap = document.createElement('div')
         wrap.className = 'msg process'
         wrap.dataset.live = '1'
@@ -597,6 +612,7 @@ export function createTimeline(ctx) {
         if (streamPaintTimer) { clearTimeout(streamPaintTimer); streamPaintTimer = null }
         clearInterval(thinkTimer)
         thinkTimer = null
+        if (thinkFlushTimer) { clearTimeout(thinkFlushTimer); thinkFlushTimer = 0 }
         if (thinkRaf) { cancelAnimationFrame(thinkRaf); thinkRaf = 0 }
         clearInterval(traceTimer)
         traceTimer = 0
@@ -634,7 +650,7 @@ export function createTimeline(ctx) {
                     group = makeTraceGroup(false)
                     chatEl.appendChild(group.wrap)
                 }
-                const html = String(m.html || '')
+                const html = sanitizeSavedHtml(String(m.html || ''))
                 if (m.role === 'think' && /^<details/i.test(html.trim())) {
                     group.body.insertAdjacentHTML('beforeend', `<div class="msg think">${html}</div>`)
                 } else {
@@ -644,6 +660,10 @@ export function createTimeline(ctx) {
                 if (m.role === 'assistant' && !String(m.html || '').replace(/<[^>]*>/g, '').trim()) continue
                 group = null
                 const b = appendMsg(m.role, restoreHtml(m.role, m.html), false, true)
+                b._entry = m
+                if (m.role === 'assistant' && m.factSummary && typeof attachFactCard === 'function') {
+                    attachFactCard(b, m.factSummary)
+                }
                 if (m.role === 'assistant' && m.metrics && m.metrics.calls > 0) {
                     attachMetricsBar(b, m.metrics)
                 }
@@ -668,6 +688,7 @@ export function createTimeline(ctx) {
         resetTurn,
         finishTurn,
         renderMessages,
+        ensureTraceGroup,
         hasThinkBlock: () => !!thinkBlock,
         isTextRendered: () => textRendered,
         markTextRendered: () => { textRendered = true }

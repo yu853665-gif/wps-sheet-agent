@@ -46,7 +46,7 @@ export function workbook() {
  * @param {object} [ws] 工作表对象
  * @returns {{ writable: boolean, reason: string }}
  */
-export function checkWritable(wb, ws) {
+function checkWritable(wb, ws) {
     try {
         if (wb && wb.ReadOnly) {
             return { writable: false, reason: '当前工作簿为只读状态，无法写入或修改。请先另存为可写副本。' }
@@ -107,7 +107,7 @@ export function books() {
  *   ② 仍乱码就退到 FullName 的末段
  *   ③ 都乱码才保留清洗后的名字（至少不留 U+FFFD）
  */
-export const REPLACEMENT_CHAR = /\uFFFD/
+const REPLACEMENT_CHAR = /\uFFFD/
 
 export function bookLabel(wb) {
     if (!wb) return ''
@@ -204,13 +204,22 @@ export function bookByName(name) {
     const want = strip(raw)
     const wantStem = stem(raw)
 
+    // 第一轮精确匹配 FullName / Name，避免同名 stem（如 汇总.xlsx vs 汇总.xls）被抢先命中
     for (const wb of list) {
         let full = ''
-        let base = ''
+        let baseName = ''
         try { full = wb.FullName ? String(wb.FullName) : '' } catch { full = '' }
-        try { base = wb.Name ? String(wb.Name) : '' } catch { base = '' }
-        if (strip(full) === want || strip(base) === want) return wb
-        if (wantStem && (stem(base) === wantStem || stem(full) === wantStem)) return wb
+        try { baseName = wb.Name ? String(wb.Name) : '' } catch { baseName = '' }
+        if (strip(full) === want || strip(baseName) === want) return wb
+    }
+    if (wantStem) {
+        for (const wb of list) {
+            let full = ''
+            let baseName = ''
+            try { full = wb.FullName ? String(wb.FullName) : '' } catch { full = '' }
+            try { baseName = wb.Name ? String(wb.Name) : '' } catch { baseName = '' }
+            if (stem(baseName) === wantStem || stem(full) === wantStem) return wb
+        }
     }
 
     const names = list.map(bookLabel).filter(Boolean)
@@ -249,7 +258,12 @@ export function bookByName(name) {
  * 跨簿歧义检查要问「别的簿里有没有同名表」，每本簿的每张表都是一次跨进程
  * 调用。一次 write 就扫 25 张表太贵，而表名在几秒内几乎不会变。
  */
-export let _bookNamesCache = { at: 0, sig: '', map: null }
+let _bookNamesCache = { at: 0, sig: '', map: null }
+
+/** 清空工作簿表名缓存（新增/删除/重命名表后调用）。 */
+export function invalidateBookNamesCache() {
+    _bookNamesCache = { at: 0, sig: '', map: null }
+}
 
 export function bookSheetNames() {
     const now = Date.now()
@@ -632,44 +646,329 @@ export function destSheetOf(parsed, fallbackSheet, createSheet) {
  * ③ 首行只有 1 个非空值但表很宽 → 很可能是合并标题，表头在第 2 行。
  *    这个判断不需要额外读，首行数据已经在手上。
  */
+const SUMMARY_ROW_RE = /^\s*(合计|总计|平均|均值|小计|汇总|备注|说明|制表|统计|最高|最低|填表人|审核人)/
+const WEIGHT_LABEL_RE = /(权重|占比|比例|满分|分值|系数|配分)/
+const KEY_HEADER_RE = /(姓名|学号|工号|编号|名称|代码|序号|身份证)/
+
+function isNumLikeCell(v) {
+    if (typeof v === 'number' && Number.isFinite(v)) return true
+    if (typeof v === 'string') {
+        const s = v.trim()
+        return s !== '' && /^-?\d+(?:\.\d+)?%?$/.test(s)
+    }
+    return false
+}
+
+function isSubHeaderWeightRow(rowArr, cols, headerRows) {
+    if (!Array.isArray(rowArr)) return false
+    const trimmed = rowArr.map((v) => (v === null || v === undefined ? '' : String(v).trim()))
+    const nonEmpty = trimmed.filter(Boolean)
+    if (!nonEmpty.length) return true
+    // 明确带权重/满分等标识词
+    if (nonEmpty.some((s) => WEIGHT_LABEL_RE.test(s)) && nonEmpty.length <= cols) return true
+    // 如果上方表头存在「姓名/学号/工号」等关键列，而该行对应格全空，且本行出现纯数字（如 5/20/100/0.2）或短比例标签 → 视为权重/分值副行
+    const keyColIdxs = []
+    for (let j = 0; j < cols; j++) {
+        let joined = ''
+        for (const hr of headerRows) {
+            const cell = hr && hr[j] !== undefined && hr[j] !== null ? String(hr[j]).trim() : ''
+            if (cell) joined += cell
+        }
+        if (KEY_HEADER_RE.test(joined) && !/序号/.test(joined)) keyColIdxs.push(j)
+    }
+    if (keyColIdxs.length > 0 && keyColIdxs.every((idx) => !trimmed[idx])) {
+        const hasSmallNums = rowArr.some((v) => isNumLikeCell(v))
+        const nonEmptyText = nonEmpty.filter((s) => !/^-?\d+(?:\.\d+)?%?$/.test(s))
+        if (hasSmallNums || nonEmptyText.length <= 2) return true
+    }
+    return false
+}
+
+/**
+ * 探测工作表真实结构（多行合并表头、权重/分值副行、真实数据起止行、完整列字母映射）。
+ * 全程最多 2 次批量区域读取，零逐格 COM 循环。
+ *
+ * @param {object} ws 工作表
+ * @param {{row1?:number,col1?:number,row2:number,col2:number}} [bounds]
+ */
+export function detectSheetStructure(ws, bounds = null) {
+    const b = bounds || usedBounds(ws)
+    const totalRows = Math.max(1, Number(b?.row2) || 1)
+    const totalCols = Math.max(1, Number(b?.col2) || 1)
+    const fallback = {
+        headerRow: 1,
+        headerRows: [1, 1],
+        dataStartRow: Math.min(totalRows, 2),
+        dataEndRow: totalRows,
+        dataRowCount: Math.max(0, totalRows - 1),
+        totalRows,
+        totalCols,
+        keyCol: null,
+        columns: []
+    }
+    try {
+        if (!ws || totalRows < 2 || totalCols < 1) return fallback
+        const scanRows = Math.min(totalRows, 12)
+        const scanCols = Math.min(totalCols, 60)
+        const topBox = { row1: 1, col1: 1, row2: scanRows, col2: scanCols, rows: scanRows, cols: scanCols }
+        const mat = readMatrix(ws, ws.Range(`A1:${cellRef(scanRows, scanCols)}`), topBox, 'value', scanRows)
+        if (!mat || !mat.length) return fallback
+
+        const rowInfo = mat.map((row, idx) => {
+            const arr = (row || []).map((v) => (v === null || v === undefined ? '' : String(v).trim()))
+            const nonEmpty = arr.filter(Boolean)
+            const numCount = (row || []).filter((v) => isNumLikeCell(v)).length
+            const idCount = nonEmpty.filter((s) => /^\d{6,}$/.test(s)).length
+            const textCount = nonEmpty.length - numCount
+            const uniq = new Set(nonEmpty).size
+            const numRatio = nonEmpty.length ? numCount / nonEmpty.length : 0
+            const isTitleLike = nonEmpty.length > 0 && nonEmpty.length <= 2 && scanCols >= 4 && numCount === 0
+            const isBlank = nonEmpty.length === 0
+            return { rowNum: idx + 1, raw: row || [], trimmed: arr, nonEmpty, numCount, textCount, idCount, uniq, numRatio, isTitleLike, isBlank }
+        })
+
+        // 识别表头主体行：高文本占比、无长学号/工号 ID、不是仅 1~2 格的大标题横幅
+        const headerScore = (ri) => {
+            if (ri.isBlank || ri.isTitleLike) return -99
+            let s = (ri.nonEmpty.length / Math.max(1, scanCols)) * 3
+            s += (ri.uniq / Math.max(1, ri.nonEmpty.length))
+            if (ri.idCount > 0) s -= 4
+            if (ri.numRatio >= 0.35) s -= 3.5
+            if (ri.textCount >= Math.min(3, scanCols)) s += 1.5
+            if (ri.nonEmpty.some((x) => KEY_HEADER_RE.test(x))) s += 2
+            return s
+        }
+
+        // 先找第一个明显的数据行（有较多数字或长 ID，且非空格数 >= min(3, scanCols)）
+        let firstDataHint = -1
+        for (let i = 0; i < rowInfo.length; i++) {
+            const ri = rowInfo[i]
+            if (ri.isBlank || ri.isTitleLike) continue
+            const hasKeyText = ri.nonEmpty.some((x) => KEY_HEADER_RE.test(x))
+            if (!hasKeyText && (ri.idCount > 0 || (ri.numRatio >= 0.3 && ri.nonEmpty.length >= Math.min(3, scanCols)))) {
+                // 若上方还没找到表头行，说明第 1 行就是数据（无表头）或还在标题区
+                firstDataHint = i
+                break
+            }
+        }
+
+        let headerStartIdx = -1
+        let headerEndIdx = -1
+        const searchEnd = firstDataHint > 0 ? firstDataHint : rowInfo.length
+        let bestIdx = 0
+        let bestScore = -Infinity
+        for (let i = 0; i < searchEnd; i++) {
+            const sc = headerScore(rowInfo[i])
+            if (sc > bestScore) { bestScore = sc; bestIdx = i }
+        }
+        if (bestScore > 0) {
+            headerStartIdx = bestIdx
+            headerEndIdx = bestIdx
+            // 向上吸纳相邻的多行表头分组行（排除标题横幅与空行）
+            for (let i = bestIdx - 1; i >= 0; i--) {
+                const ri = rowInfo[i]
+                if (ri.isBlank || ri.isTitleLike) break
+                if (ri.idCount === 0 && ri.numRatio < 0.25 && ri.textCount >= 2) headerStartIdx = i
+                else break
+            }
+            // 向下吸纳相邻的子表头行（如父表头「平时成绩」下一行是「出勤/作业/互动」）
+            for (let i = bestIdx + 1; i < searchEnd; i++) {
+                const ri = rowInfo[i]
+                if (ri.isBlank || ri.isTitleLike) break
+                if (ri.idCount === 0 && ri.numRatio < 0.25 && ri.textCount >= 2) headerEndIdx = i
+                else break
+            }
+        } else {
+            // 无明显表头时回落首行
+            headerStartIdx = 0
+            headerEndIdx = 0
+        }
+
+        // 跳过表头后的空行与权重/分值/空键副行，锁定真正的 dataStartRow
+        const headerSlice = mat.slice(headerStartIdx, headerEndIdx + 1)
+        let dataStartIdx = headerEndIdx + 1
+        while (dataStartIdx < mat.length && dataStartIdx < totalRows) {
+            const ri = rowInfo[dataStartIdx]
+            if (ri.isBlank) { dataStartIdx++; continue }
+            // 如果下方仍有数据行，且当前行是权重/满分/空键副行 → 跳过
+            const hasMoreAfter = dataStartIdx + 1 < mat.length && !rowInfo[dataStartIdx + 1].isBlank
+            if (hasMoreAfter && isSubHeaderWeightRow(ri.raw, scanCols, headerSlice)) {
+                dataStartIdx++
+                continue
+            }
+            break
+        }
+        const headerStartRow = headerStartIdx + 1
+        const headerEndRow = headerEndIdx + 1
+        const dataStartRow = Math.min(totalRows, dataStartIdx + 1)
+
+        // 构建每列完整列名映射（从多行表头合并，忽略标题行）
+        const columns = []
+        let keyCol = null
+        for (let j = 0; j < scanCols; j++) {
+            const parts = []
+            for (let r = headerStartIdx; r <= headerEndIdx; r++) {
+                const ri = rowInfo[r]
+                if (!ri || ri.isTitleLike) continue
+                const txt = ri.trimmed[j]
+                if (txt && !parts.includes(txt)) parts.push(txt)
+            }
+            const name = parts.length ? parts[parts.length - 1] : ''
+            const fullName = parts.join('/')
+            const colLetter = numToCol(j + 1)
+            columns.push({ col: j + 1, colLetter, name, fullName })
+            if (!keyCol && /(姓名|学号|工号)/.test(name)) keyCol = { col: j + 1, colLetter, name }
+        }
+        // 若未找到姓名/学号列，尝试找首个非序号有值文本列
+        if (!keyCol) {
+            const alt = columns.find((c) => c.name && KEY_HEADER_RE.test(c.name) && !/序号/.test(c.name))
+            if (alt) keyCol = { col: alt.col, colLetter: alt.colLetter, name: alt.name }
+        }
+
+        // 探测 dataEndRow（跳过末尾空行与「合计/平均/统计」汇总行）
+        let dataEndRow = totalRows
+        if (totalRows > dataStartRow && totalRows <= 2000) {
+            const probeCols = Math.min(totalCols, 10)
+            const readEndCols = Math.min(scanCols, totalCols)
+            const canFull = (totalRows - dataStartRow + 1) * readEndCols <= 25000
+            if (canFull) {
+                const tailBox = {
+                    row1: dataStartRow, col1: 1, row2: totalRows, col2: readEndCols,
+                    rows: totalRows - dataStartRow + 1, cols: readEndCols
+                }
+                const tailMat = readMatrix(ws, ws.Range(`${cellRef(dataStartRow, 1)}:${cellRef(totalRows, readEndCols)}`), tailBox, 'value', tailBox.rows)
+                let endIdx = tailMat.length - 1
+                while (endIdx >= 0) {
+                    const row = tailMat[endIdx] || []
+                    const trimmed = row.map((v) => (v === null || v === undefined ? '' : String(v).trim()))
+                    const nonEmpty = trimmed.filter(Boolean)
+                    if (!nonEmpty.length) { endIdx--; continue }
+                    const firstText = trimmed.slice(0, Math.min(4, probeCols)).find((s) => s && !isNumLikeCell(s)) || ''
+                    const keyEmpty = keyCol && keyCol.col <= trimmed.length ? !trimmed[keyCol.col - 1] : false
+                    if (SUMMARY_ROW_RE.test(firstText) && (keyEmpty || !keyCol || SUMMARY_ROW_RE.test(trimmed[keyCol.col - 1] || ''))) {
+                        endIdx--
+                        continue
+                    }
+                    // 若存在明确关键列（姓名/学号），且该行关键列为空同时非空很少，视为尾部注脚/杂行
+                    if (keyEmpty && nonEmpty.length <= 2) {
+                        endIdx--
+                        continue
+                    }
+                    break
+                }
+                dataEndRow = endIdx >= 0 ? (dataStartRow + endIdx) : dataStartRow
+            }
+        }
+
+        return {
+            headerRow: headerEndRow,
+            headerRows: [headerStartRow, headerEndRow],
+            dataStartRow,
+            dataEndRow: Math.max(dataStartRow, dataEndRow),
+            dataRowCount: dataEndRow >= dataStartRow ? (dataEndRow - dataStartRow + 1) : 0,
+            totalRows,
+            totalCols,
+            keyCol,
+            columns
+        }
+    } catch {
+        return fallback
+    }
+}
+
 export function headPreview(ws, b) {
     try {
         if (!b || b.row2 < 1 || b.col2 < 1) return null
+        // 宽表（>12 列）或较高表（>4 行）先走多行结构探测，直接暴露尾部汇总列字母（如 AF/AG）与真实数据行区间
+        if (b.col2 > 12 || b.row2 > 6) {
+            const st = detectSheetStructure(ws, b)
+            const cols = Array.isArray(st.columns) ? st.columns : []
+            const namedCols = cols.filter((c) => c.name)
+            if (b.col2 > 12 && namedCols.length > 0) {
+                const fmt = (c) => {
+                    const label = c.name ? (c.name.length > 10 ? `${c.name.slice(0, 10)}…` : c.name) : '（空）'
+                    return `${c.colLetter}:${label}`
+                }
+                const headCols = cols.slice(0, Math.min(8, cols.length))
+                const headPart = headCols.map(fmt)
+                const tailPart = namedCols.length > 6 ? namedCols.slice(-6).map(fmt) : []
+                const dedupTail = tailPart.filter((x) => !headPart.includes(x))
+                const text = dedupTail.length
+                    ? `${headPart.join('、')} … ${dedupTail.join('、')}`
+                    : headPart.join('、')
+                const notes = [`共 ${b.col2} 列`]
+                if (st.headerRow > 1) notes.push(`表头行 ${st.headerRows[0] === st.headerRows[1] ? st.headerRow : `${st.headerRows[0]}~${st.headerRows[1]}`}`)
+                notes.push(`数据行 ${st.dataStartRow}~${st.dataEndRow}（共 ${st.dataRowCount} 行）`)
+                if (st.dataStartRow > st.headerRow + 1) {
+                    notes.push(`第 ${st.headerRow + 1}~${st.dataStartRow - 1} 行为副行/权重/空行勿纳入统计`)
+                }
+                return { text, note: notes.join('；'), raw: cols.map((c) => c.name), headerRow: st.headerRow, structure: st }
+            }
+            if (st.headerRow > 2 || st.dataStartRow > st.headerRow + 1) {
+                const shown = cols.slice(0, 12)
+                const hasGap = shown.some((c) => !c.name)
+                const text = shown.map((c) => {
+                    const t = c.name ? (c.name.length > 10 ? `${c.name.slice(0, 10)}…` : c.name) : '（空）'
+                    return hasGap ? `${c.colLetter}:${t}` : t
+                }).join('、')
+                const notes = [
+                    `表头行 ${st.headerRows[0] === st.headerRows[1] ? st.headerRow : `${st.headerRows[0]}~${st.headerRows[1]}`}`,
+                    `数据行 ${st.dataStartRow}~${st.dataEndRow}（共 ${st.dataRowCount} 行）`
+                ]
+                if (st.dataStartRow > st.headerRow + 1) {
+                    notes.push(`第 ${st.headerRow + 1}~${st.dataStartRow - 1} 行为副行/权重/空行勿纳入统计`)
+                }
+                return { text, note: notes.join('；'), raw: cols.map((c) => c.name), headerRow: st.headerRow, structure: st }
+            }
+        }
         const c2 = Math.min(b.col2, 12)
-        const box = { row1: 1, col1: 1, row2: 1, col2: c2, rows: 1, cols: c2 }
-        const r1 = readMatrix(ws, ws.Range(`A1:${cellRef(1, c2)}`), box, 'value', 1)
-        const cells = (r1[0] || []).map((v) => (v === null || v === undefined ? '' : String(v).trim()))
-        // 尾部空列没有信息，去掉；中间的空列必须留着占位
-        while (cells.length && !cells[cells.length - 1]) cells.pop()
+        const scanRows = Math.min(b.row2, 4)
+        const box = { row1: 1, col1: 1, row2: scanRows, col2: c2, rows: scanRows, cols: c2 }
+        const mat = readMatrix(ws, ws.Range(`A1:${cellRef(scanRows, c2)}`), box, 'value', scanRows)
+        if (!mat || !mat.length) return null
+        const trimCells = (row) => {
+            const arr = (row || []).map((v) => (v === null || v === undefined ? '' : String(v).trim()))
+            while (arr.length && !arr[arr.length - 1]) arr.pop()
+            return arr
+        }
+        const scoreRow = (cells, rawRow) => {
+            const nonEmpty = cells.filter(Boolean)
+            if (!nonEmpty.length) return -99
+            const fill = nonEmpty.length / Math.max(1, c2)
+            const idLike = nonEmpty.filter((s) => /^\d{6,}$/.test(s)).length
+            const numLike = (rawRow || []).filter((v) => typeof v === 'number' || (typeof v === 'string' && /^-?\d+(\.\d+)?%?$/.test(v.trim()))).length
+            let s = fill * 2 + (new Set(nonEmpty).size / nonEmpty.length)
+            if (nonEmpty.length <= 2 && c2 >= 4) s -= 3
+            if (idLike > 0) s -= 2.5
+            if (numLike / nonEmpty.length >= 0.3) s -= 2.5
+            return s
+        }
+        let bestIdx = 0
+        let bestScore = -Infinity
+        for (let i = 0; i < mat.length; i++) {
+            const sc = scoreRow(trimCells(mat[i]), mat[i])
+            if (sc > bestScore) { bestScore = sc; bestIdx = i }
+        }
+        const cells = trimCells(mat[bestIdx])
         if (!cells.length) return null
 
         const filled = cells.filter(Boolean).length
         const hasGap = filled < cells.length
         const text = cells.map((c, i) => {
             const t = c ? (c.length > 10 ? `${c.slice(0, 10)}…` : c) : '（空）'
-            /* 有空格时必须带列字母：否则「中间空一列」会让后面全体左移，
-               模型据此建的列映射是错的。用 G:GPA 而不是 GGPA，避免读成列名 G G P A */
-            return hasGap ? `${numToCol(b.col1 + i)}:${t}` : t
+            return hasGap ? `${numToCol(1 + i)}:${t}` : t
         }).join('、')
         const notes = []
-        if (filled === 1 && c2 > 4) {
+        if (bestIdx > 0) {
+            notes.push(`前 ${bestIdx} 行为标题/空行，读取请传 header:${bestIdx + 1}`)
+        } else if (filled === 1 && c2 > 4) {
             notes.push('首行只有 1 个值而表很宽，可能是合并的标题行 —— 表头多半在第 2 行')
         }
-        /*
-         * 尾部空表头被 pop 掉了（省 token），但必须说一声。
-         * 不说的话，「列了 9 个表头」和「数据区 12 列」对不上，
-         * 模型会以为还有内容没看到，再去读一遍确认 —— 实测就多花了 4 秒。
-         */
         if (cells.length < c2) {
-            notes.push(`${numToCol(b.col1 + cells.length)} 列起表头为空`)
+            notes.push(`${numToCol(1 + cells.length)} 列起表头为空`)
         }
         if (b.col2 > c2) notes.push(`共 ${b.col2} 列，这里只列了前 ${c2} 列`)
-        /*
-         * raw 只用于「表头是否相同」的比对，不进提示词。
-         * 必须用未截断的原文：表名长度不同会让 10 字截断切在不同位置，
-         * 「▍行管 就业分析（源…」和「▍自动化 就业分析（…」明明同构却比不上。
-         */
-        return { text, note: notes.join('；'), raw: cells }
+        return { text, note: notes.join('；'), raw: cells, headerRow: bestIdx + 1 }
     } catch { return null }
 }
 
@@ -711,6 +1010,15 @@ export function normAddr(addr) {
  * 解析区域地址，返回 { sheetName, addr }。
  * 支持 "Sheet2!A1:B10" 形式。
  */
+export function hasSheet(wb, name) {
+    if (!wb || !name) return false
+    try {
+        return !!wb.Sheets.Item(name)
+    } catch {
+        return false
+    }
+}
+
 export function parseTarget(target, defaultSheet) {
     let raw = String(target ?? '').trim()
     let book = ''
@@ -719,12 +1027,14 @@ export function parseTarget(target, defaultSheet) {
      * 跨簿前缀：[文件名.xlsx]Sheet1!A1
      *
      * 用方括号而不是自定义分隔符：这是 Excel/WPS 自己的外部引用写法，
-     * 模型本来就见过，用户一看也懂。也兼容 '[' + 簿 + ']表' + '!A1 的整体引号形式。
+     * 模型本来就见过，用户一看也懂。也兼容 '[' + 簿 + ']表' + '!A1 的整体引号形式，
+     * 以及 Excel 规范中工作表名内单引号转义为 ''（如 'O''Brien'!A1）。
      */
-    const quoted = /^'\[([^\]]+)\]([^']*)'(!.*)?$/.exec(raw)
+    const quoted = /^'\[([^\]]+)\]((?:''|[^'])*)'(!.*)?$/.exec(raw)
     if (quoted) {
         book = quoted[1].trim()
-        raw = `${quoted[2]}${quoted[3] || ''}`.trim()
+        const unescapedSheet = quoted[2].replace(/''/g, "'")
+        raw = `${unescapedSheet}${quoted[3] || ''}`.trim()
     } else if (raw.startsWith('[')) {
         const close = raw.indexOf(']')
         if (close > 1) {
@@ -737,8 +1047,10 @@ export function parseTarget(target, defaultSheet) {
 
     if (idx >= 0) {
         let sName = raw.slice(0, idx).trim()
-        // 去掉工作表名外的引号
-        if (sName.startsWith("'") && sName.endsWith("'")) sName = sName.slice(1, -1)
+        // 去掉工作表名外的引号并还原 '' 转义
+        if (sName.startsWith("'") && sName.endsWith("'") && sName.length >= 2) {
+            sName = sName.slice(1, -1).replace(/''/g, "'")
+        }
         const rest = raw.slice(idx + 1).trim()
         // 只写了表名（"汇总!"）时地址留空，由 range() 按整张已用区域处理。
         // 之前在这里直接 normAddr('') 会抛「非法单元格地址」—— 模型拆位错时常这样写。
@@ -757,7 +1069,7 @@ export function parseTarget(target, defaultSheet) {
  * 一律加单引号：Excel/WPS 允许给任意表名加引号，含有空格、数字开头、
  * 带中划线的表名不加引号才是错的。名字里的单引号按 Excel 规则双写。
  */
-export function quoteSheet(name) {
+function quoteSheet(name) {
     return `'${String(name).replace(/'/g, "''")}'`
 }
 
@@ -984,7 +1296,7 @@ export function contiguousBlock(ws, seed) {
 
 
 /** 公式里的单元格引用（含 $ 绝对引用）。 */
-export const REF_TOKEN_RE = /(\$?)([A-Z]{1,3})(\$?)(\d{1,7})/g
+const REF_TOKEN_RE = /(\$?)([A-Z]{1,3})(\$?)(\d{1,7})/g
 
 
 /**
@@ -993,31 +1305,49 @@ export const REF_TOKEN_RE = /(\$?)([A-Z]{1,3})(\$?)(\d{1,7})/g
  * 循环引用在 WPS 里不报错，直接算出 0 —— 模型只会看到「结果不对」，
  * 却不知道是自己引了自己。这里在写入前就拦住。
  */
-export function referencesCell(formula, row, col) {
-    const text = String(formula || '')
-    if (!text.startsWith('=')) return false
-    // 区域：A1:B10 或 $A$1:$B$10
-    const rangeRe = /(\$?[A-Z]{1,3}\$?\d{1,7})\s*:\s*(\$?[A-Z]{1,3}\$?\d{1,7})/g
+export function referencesCell(formula, row, col, currentSheetName = '') {
+    const raw = String(formula || '')
+    if (!raw.startsWith('=')) return false
+    // 先剥离字符串字面量，避免 ="参见 A1" 误报自引用
+    const text = raw.replace(/"(?:""|[^"])*"/g, '""')
+    const curSheet = String(currentSheetName || '').trim().toLowerCase()
+    const isSameSheet = (rawPrefix) => {
+        if (!rawPrefix) return true
+        const p = rawPrefix.slice(0, -1).trim()
+        if (!p) return true
+        if (p.includes('[') && p.includes(']')) return false
+        const unquoted = (p.startsWith("'") && p.endsWith("'"))
+            ? p.slice(1, -1).replace(/''/g, "'")
+            : p
+        return !!curSheet && unquoted.toLowerCase() === curSheet
+    }
+    const prefixSrc = `(?:(?:'(?:''|[^'])+'|\\[[^\\]]+\\][^!\\s(,+\\-*/=^&<>:]+|[^\\s'"(,+\\-*/=^&<>:!]+)!)`
+    // 区域：可选表名前缀 + A1:B10 或 $A$1:$B$10（不区分大小写，排除标识符前缀）
+    const rangeRe = new RegExp(`(${prefixSrc})?(?<![A-Za-z0-9_.])(\\$?[A-Za-z]{1,3}\\$?\\d{1,7})\\s*:\\s*(\\$?[A-Za-z]{1,3}\\$?\\d{1,7})(?![A-Za-z0-9_(])`, 'gi')
     let m
     const spans = []
     while ((m = rangeRe.exec(text))) {
-        const a = parseRefToken(m[1])
-        const b2 = parseRefToken(m[2])
-        if (a && b2) spans.push({ a, b: b2, text: m[0] })
+        const prefix = m[1] || ''
+        const a = parseRefToken(m[2].toUpperCase())
+        const b2 = parseRefToken(m[3].toUpperCase())
+        if (a && b2) spans.push({ a, b: b2, text: m[0], same: isSameSheet(prefix) })
     }
     for (const s of spans) {
+        if (!s.same) continue
         const r1 = Math.min(s.a.row, s.b.row)
         const r2 = Math.max(s.a.row, s.b.row)
         const c1 = Math.min(s.a.col, s.b.col)
         const c2 = Math.max(s.a.col, s.b.col)
         if (row >= r1 && row <= r2 && col >= c1 && col <= c2) return { via: s.text }
     }
-    // 单格引用：先去掉区域片段，避免把区域端点当成单格
+    // 单格引用：先去掉区域片段，避免把区域端点当成单格；同时保留可选表名前缀识别跨表引用
     const stripped = spans.reduce((acc, s) => acc.split(s.text).join(' '), text)
-    REF_TOKEN_RE.lastIndex = 0
+    const cellWithPrefixRe = new RegExp(`(${prefixSrc})?(?<![A-Za-z0-9_.])(\\$?[A-Za-z]{1,3}\\$?\\d{1,7})(?![A-Za-z0-9_(])`, 'gi')
     let t
-    while ((t = REF_TOKEN_RE.exec(stripped))) {
-        const ref = parseRefToken(t[0])
+    while ((t = cellWithPrefixRe.exec(stripped))) {
+        const prefix = t[1] || ''
+        if (!isSameSheet(prefix)) continue
+        const ref = parseRefToken(t[2].toUpperCase())
         if (ref && ref.row === row && ref.col === col) return { via: t[0] }
     }
     return false
@@ -1040,11 +1370,23 @@ export function parseRefToken(token) {
  *
  * 用于 `fill_formula` 的 anchor:true：整块下移时引用不再跟着跑，
  * 适合「每一行都要引用同一块数据」的场景。
+ * 跳过字符串字面量（"..."）、带引号表名（'...'）、未加引号表名（Q1!）、
+ * 函数名（LOG10(）以及科学计数法（1E5）。
  */
 export function anchorRefsIn(formula) {
-    return String(formula || '').replace(
-        /(\$?)([A-Z]{1,3})(\$?)(\d{1,7})/g,
-        (m, cAbs, col, rAbs, row) => `$${col}$${row}`
+    const src = String(formula || '')
+    return src.replace(
+        /("(?:""|[^"])*")|('(?:''|[^'])*')|(\[[^\]]*\])|([^\s'"(),+\-*/^&<>=:!]+!)|(?<![A-Za-z0-9_.])(\$?)([A-Za-z]{1,3})(\$?)(\d{1,7})(?![A-Za-z0-9_(!])/g,
+        (m, strLit, quotedSheet, bookRef, sheetPrefix, cAbs, col, rAbs, row, offset) => {
+            if (strLit || quotedSheet || bookRef || sheetPrefix) return m
+            // 排除 1E5 科学计数法（前面紧跟数字或小数点，已在 lookbehind 排除）与超界列字母
+            const colNum = colToNum(col.toUpperCase())
+            const rowNum = Number(row)
+            if (colNum < 1 || colNum > 16384 || rowNum < 1 || rowNum > 1048576) return m
+            // 排除前面紧跟感叹号前未加引号的工作表名残留（此处 (?![...!]) 已拦截末尾 !）
+            if (offset > 0 && /[0-9]/.test(src[offset - 1])) return m
+            return `$${col.toUpperCase()}$${row}`
+        }
     )
 }
 
@@ -1187,7 +1529,7 @@ export const ERR_RE = /^#(VALUE|NAME|REF|N\/A|DIV\/0|NUM|NULL|SPILL|CALC|GETTING
 
 
 /** 部分版本会把错误直接给成负整数错误码，一并映射成文本。 */
-export const ERR_CODE = {
+const ERR_CODE = {
     '-2146826288': '#NULL!',
     '-2146826281': '#DIV/0!',
     '-2146826273': '#VALUE!',
@@ -1275,7 +1617,7 @@ export function readMatrix(ws, r, b, mode, maxRows) {
 }
 
 
-export function readMatrixRaw(ws, r, b, mode, maxRows) {
+function readMatrixRaw(ws, r, b, mode, maxRows) {
     const limit = Math.min(b.rows, Math.max(1, maxRows))
     const cols = b.cols
     /*
@@ -1301,9 +1643,15 @@ export function readMatrixRaw(ws, r, b, mode, maxRows) {
         const sub = ws.Range(subAddr)
 
         const withinLimit = limit * cols <= BULK_CELL_LIMIT
-        const bulk = withinLimit
-            ? (mode === 'formula' ? sub.Formula : sub.Value2)
-            : undefined
+        let bulk
+        if (withinLimit) {
+            if (mode === 'formula') {
+                try { bulk = sub.Formula2 } catch { bulk = undefined }
+                if (bulk === undefined || bulk === null) bulk = sub.Formula
+            } else {
+                bulk = sub.Value2
+            }
+        }
         if (bulk !== undefined && bulk !== null) {
             if (Array.isArray(bulk)) {
                 if (Array.isArray(bulk[0])) {
@@ -1340,7 +1688,12 @@ export function readMatrixRaw(ws, r, b, mode, maxRows) {
             let block
             try {
                 const sub = ws.Range(from === to ? cellRef(from, colNum) : `${cellRef(from, colNum)}:${cellRef(to, colNum)}`)
-                block = mode === 'formula' ? sub.Formula : sub.Value2
+                if (mode === 'formula') {
+                    try { block = sub.Formula2 } catch { block = undefined }
+                    if (block === undefined || block === null) block = sub.Formula
+                } else {
+                    block = sub.Value2
+                }
             } catch {
                 block = undefined
             }
@@ -1430,7 +1783,7 @@ export function autoAddress(ws) {
  * @param {string} target "A1" 或 "Sheet2!A1:B10"，或 "auto"（整张已用区域）
  */
 /** 工作表最大行数 / 列数（Excel 与 WPS 一致）。 */
-export const MAX_ROW = 1048576
+const MAX_ROW = 1048576
 
 export const MAX_COL = 16384
 
@@ -1441,7 +1794,7 @@ export const MAX_COL = 16384
  * 展开后再交给 read/fillFormula 按实际数据区裁剪。
  * @returns {string|null} 不是整列/整行时返回 null
  */
-export function expandAxisAddr(addr) {
+function expandAxisAddr(addr) {
     const cols = /^([A-Z]{1,3}):([A-Z]{1,3})$/.exec(addr)
     if (cols) {
         const c1 = colToNum(cols[1])
@@ -1472,7 +1825,7 @@ export function looksLikeAddr(s) {
 
 
 /** 全角标点归一：模型常把 ! : , 。 写成中文标点，直接当表名/地址会解析失败。 */
-export function normalizePunct(text) {
+function normalizePunct(text) {
     return String(text ?? '')
         .replace(/！/g, '!')
         .replace(/：/g, ':')
@@ -1487,7 +1840,7 @@ export function normalizePunct(text) {
  * @param {string} name 表名
  * @param {object} wb 工作簿
  */
-export function sheetTolerantIn(name, wb) {
+function sheetTolerantIn(name, wb) {
     try {
         return sheetIn(wb, name)
     } catch (err) {
@@ -1501,7 +1854,7 @@ export function sheetTolerantIn(name, wb) {
 
 
 /** 地址是否超出工作表边界（只认 A1 / A1:B2 形式）。 */
-export function addrOutOfBounds(addr) {
+function addrOutOfBounds(addr) {
     const m = /^\$?([A-Z]{1,3})\$?(\d{1,8})(?::\$?([A-Z]{1,3})\$?(\d{1,8}))?$/i.exec(String(addr || '').trim())
     if (!m) return null
     const cells = [[m[1], m[2]], [m[3] || m[1], m[4] || m[2]]]
@@ -1635,7 +1988,7 @@ export function range(target, defaultSheet, opt = {}) {
     }
     if (!r) throw codedError('ERANGE', `无法定位区域「${addr}」`, { hint: '请检查地址写法（A1 / A1:C3 / 表名!A1）。' })
     return {
-        ws, r, addr, sheetName: sheetName(ws), auto, created: !!opt.createSheet && !existed,
+        ws, r, addr, sheetName: sheetName(ws), auto, created: !!opt.createSheet && !!t.sheetName && !existed,
         book: bookLabel(wb), crossBook, hadBook: !!t.book, explicitSheet: !!t.sheetName
     }
 }
@@ -1671,17 +2024,6 @@ export function shrinkToUsed(ws, b) {
 export function mergeAreasOf(ws, b) {
     const out = []
     let known = false
-    try {
-        const r = ws.Range(boxAddr(b))
-        const ma = r.MergeArea
-        if (ma && ma.Rows && ma.Columns) {
-            known = true
-            if (Number(ma.Rows.Count) > 1 || Number(ma.Columns.Count) > 1) {
-                const a = String(ma.Address ? ma.Address() : boxAddr(b)).replace(/\$/g, '')
-                if (a) out.push(a)
-            }
-        }
-    } catch { /* 版本不支持 MergeArea */ }
     if (Array.isArray(ws._merged)) {
         known = true
         for (const a of ws._merged) {
@@ -1690,7 +2032,62 @@ export function mergeAreasOf(ws, b) {
             if (bb.col2 < b.col1 || bb.col1 > b.col2 || bb.row2 < b.row1 || bb.row1 > b.row2) continue
             out.push(String(a))
         }
+        return { areas: [...new Set(out)].slice(0, 10), known }
     }
+    try {
+        const r = ws.Range(boxAddr(b))
+        const mc = r.MergeCells
+        if (mc === false) {
+            // 整块区域确定无任何合并单元格：切忌对多格未合并区域调 r.MergeArea
+            // （WPS/Excel COM 在未合并多格上会返回自身，误把整张表记成一个大合并块）
+            known = true
+        } else if (mc === true) {
+            // 整块区域完全处于同一合并块内，取左上单格的 MergeArea 最稳妥
+            known = true
+            const topLeft = ws.Range(cellRef(b.row1, b.col1))
+            const ma = topLeft.MergeArea || r.MergeArea
+            if (ma && ma.Rows && ma.Columns && (Number(ma.Rows.Count) > 1 || Number(ma.Columns.Count) > 1)) {
+                const a = String(ma.Address ? ma.Address() : boxAddr(b)).replace(/\$/g, '')
+                if (a) out.push(a)
+            }
+        } else if (mc === null || mc === undefined) {
+            // mc === null 表示区域内混有部分合并格；做有界单格探测避免卡死大表
+            const totalCells = b.rows * b.cols
+            if (mc === null && totalCells <= 4000) {
+                known = true
+                const seen = new Set()
+                const maxRows = Math.min(b.rows, 200)
+                const maxCols = Math.min(b.cols, 40)
+                for (let dr = 0; dr < maxRows && out.length < 10; dr++) {
+                    for (let dc = 0; dc < maxCols && out.length < 10; dc++) {
+                        try {
+                            const c = ws.Range(cellRef(b.row1 + dr, b.col1 + dc))
+                            if (c.MergeCells === true) {
+                                const ma = c.MergeArea
+                                if (ma && ma.Rows && ma.Columns && (Number(ma.Rows.Count) > 1 || Number(ma.Columns.Count) > 1)) {
+                                    const a = String(ma.Address ? ma.Address() : '').replace(/\$/g, '')
+                                    if (a && !seen.has(a)) {
+                                        seen.add(a)
+                                        out.push(a)
+                                    }
+                                }
+                            }
+                        } catch { /* ignore */ }
+                    }
+                }
+            } else if (b.rows === 1 && b.cols === 1) {
+                // 单格兜底：兼容未实现 MergeCells 但实现了 MergeArea 的环境
+                const ma = r.MergeArea
+                if (ma && ma.Rows && ma.Columns) {
+                    known = true
+                    if (Number(ma.Rows.Count) > 1 || Number(ma.Columns.Count) > 1) {
+                        const a = String(ma.Address ? ma.Address() : boxAddr(b)).replace(/\$/g, '')
+                        if (a) out.push(a)
+                    }
+                }
+            }
+        }
+    } catch { /* 版本不支持 MergeCells/MergeArea */ }
     return { areas: [...new Set(out)].slice(0, 10), known }
 }
 
@@ -1735,3 +2132,101 @@ export function mergeAreasOf(ws, b) {
  * 而且用户自己能在表里看见、能改。
  * ================================================================== */
 export const SPEC_SHEET = '_口径'
+
+/**
+ * 工作簿生命周期管理（新建临时工作簿 / 列出已打开工作簿 / 安全关闭）。
+ * 供真机非破坏性冒烟测试与多工作簿编排使用。
+ * @param {'list'|'new'|'create'|'close'} [action='list']
+ * @param {object} [opt]
+ * @param {string} [opt.name] 目标工作簿名（close 必传，防止误关用户当前文档）
+ * @param {boolean} [opt.save=false] close 时是否保存（默认 false，绝不弹窗/误改磁盘）
+ * @param {boolean} [opt.allowActive=false] 是否允许未传 name 时关闭活动工作簿
+ */
+export function manageWorkbook(action = 'list', opt = {}) {
+    const a = app()
+    const wbs = a.Workbooks
+    const act = String(action || 'list').toLowerCase()
+
+    const listOpen = () => {
+        const list = []
+        let activeName = null
+        try { activeName = a.ActiveWorkbook ? String(a.ActiveWorkbook.Name || '') : null } catch { activeName = null }
+        const n = wbs && Number.isFinite(Number(wbs.Count)) ? Number(wbs.Count) : 0
+        for (let i = 1; i <= n; i++) {
+            try {
+                const wb = wbs.Item(i)
+                if (!wb) continue
+                list.push({
+                    index: i,
+                    name: String(wb.Name || ''),
+                    saved: wb.Saved !== false,
+                    active: !!(activeName && String(wb.Name || '') === activeName)
+                })
+            } catch { /* ignore */ }
+        }
+        return { count: list.length, activeWorkbook: activeName, workbooks: list }
+    }
+
+    if (act === 'list' || act === 'list_open') {
+        return listOpen()
+    }
+
+    if (act === 'new' || act === 'create') {
+        if (!wbs || typeof wbs.Add !== 'function') {
+            throw codedError('EUNSUPPORTED', '当前宿主不支持 Workbooks.Add 新建工作簿')
+        }
+        const created = wbs.Add()
+        const wb = created || a.ActiveWorkbook
+        const name = wb ? String(wb.Name || '') : ''
+        const sheets = []
+        try {
+            const sc = wb && wb.Sheets ? Number(wb.Sheets.Count || 0) : 0
+            for (let i = 1; i <= sc; i++) {
+                try { sheets.push(String(wb.Sheets.Item(i).Name || '')) } catch { /* ignore */ }
+            }
+        } catch { /* ignore */ }
+        let activeSheet = ''
+        try { activeSheet = wb && wb.ActiveSheet ? String(wb.ActiveSheet.Name || '') : (sheets[0] || '') } catch { activeSheet = sheets[0] || '' }
+        return { action: 'new', name, activeSheet, sheets }
+    }
+
+    if (act === 'close') {
+        const targetName = String(opt.name || '').trim()
+        if (!targetName && !opt.allowActive) {
+            throw codedError('EARGS', 'close 必须指定工作簿名 name（防止误关当前用户工作簿）', {
+                hint: '请先通过 list 取得工作簿名，再传 { action: "close", name: "工作簿名", save: false }'
+            })
+        }
+        let targetWb = null
+        if (targetName) {
+            const n = wbs && Number.isFinite(Number(wbs.Count)) ? Number(wbs.Count) : 0
+            for (let i = 1; i <= n; i++) {
+                try {
+                    const candidate = wbs.Item(i)
+                    if (candidate && sameBookName(String(candidate.Name || ''), targetName)) {
+                        targetWb = candidate
+                        break
+                    }
+                } catch { /* ignore */ }
+            }
+            if (!targetWb) {
+                throw codedError('ENOENT', `找不到已打开的工作簿：「${targetName}」`, {
+                    hint: `当前已打开：${listOpen().workbooks.map((x) => x.name).join('、') || '(无)'}`
+                })
+            }
+        } else {
+            targetWb = a.ActiveWorkbook
+        }
+        if (!targetWb || typeof targetWb.Close !== 'function') {
+            throw codedError('EUNSUPPORTED', '当前宿主不支持 Workbook.Close 关闭工作簿')
+        }
+        const closedName = String(targetWb.Name || targetName)
+        const save = opt.save === true
+        targetWb.Close(save)
+        return { action: 'close', name: closedName, saved: save, closed: true }
+    }
+
+    throw codedError('EARGS', `未知的 manageWorkbook action：「${action}」`, {
+        hint: '可用值：list / new / close'
+    })
+}

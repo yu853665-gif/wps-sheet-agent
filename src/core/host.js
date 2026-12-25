@@ -38,6 +38,40 @@ export function isMockHost() {
 }
 
 /**
+ * 识别当前 WPS 宿主应用类型：'wps'（文字/Word）或 'et'（表格/Spreadsheet）。
+ * @returns {'et'|'wps'}
+ */
+export function detectHostApp() {
+    try {
+        if (typeof location !== 'undefined' && location.search) {
+            const p = new URLSearchParams(location.search)
+            const h = (p.get('host') || '').toLowerCase()
+            const m = (p.get('mock') || '').toLowerCase()
+            if (h === 'word' || h === 'wps' || m === 'word' || m === 'wps') return 'wps'
+            if (h === 'sheet' || h === 'et' || m === 'sheet' || m === 'et') return 'et'
+        }
+    } catch { /* ignore */ }
+    const app = getApp()
+    if (app) {
+        if (app.__hostType === 'wps' || app.__hostType === 'et') return app.__hostType
+        if (app.ActiveDocument !== undefined || (app.Documents !== undefined && app.ActiveWorkbook === undefined)) {
+            return 'wps'
+        }
+    }
+    return 'et'
+}
+
+/** 当前是否运行在 WPS 文字（Word）宿主内。 */
+export function isWordHost() {
+    return detectHostApp() === 'wps'
+}
+
+/** 当前是否运行在 WPS 表格宿主内。 */
+export function isSheetHost() {
+    return detectHostApp() === 'et'
+}
+
+/**
  * 返回统一的安全键值存储（localStorage 优先，其次 WPS PluginStorage，最后内存兜底）。
  */
 export function safeStorage() {

@@ -6,6 +6,15 @@ import { copyFile, functionsScanner } from 'wpsjs/vite_plugins'
 export default defineConfig({
     base: './',
     plugins: [
+        {
+            name: 'inject-wps-classic-main',
+            transformIndexHtml: {
+                order: 'post',
+                handler(html) {
+                    return html.replace('<!-- WPS_MAIN_SCRIPT -->', '<script type="text/javascript" src="./main.js"></script>')
+                }
+            }
+        },
         copyFile({ src: 'manifest.xml', dest: 'manifest.xml' }),
         copyFile({ src: 'images', dest: 'images' }),
         copyFile({ src: 'main.js', dest: 'main.js' }),

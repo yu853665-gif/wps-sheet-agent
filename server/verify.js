@@ -74,14 +74,24 @@ async function get(path) {
  */
 const SHEET_PARTS = [
     'src/core/sheet.js', 'src/core/sheet/base.js', 'src/core/sheet/read.js',
+    'src/core/sheet/backup.js', 'src/core/sheet/format.js',
     'src/core/sheet/write.js', 'src/core/sheet/formula.js',
     'src/core/sheet/audit.js', 'src/core/sheet/transform.js',
-    'src/core/sheet/analyze.js', 'src/core/sheet/checkpoint.js'
+    'src/core/sheet/analyze.js', 'src/core/sheet/checkpoint.js',
+    'src/core/sheet/visual.js', 'src/core/sheet/link.js'
 ]
 const UI_PARTS = [
     'src/ui/taskpane.js', 'src/ui/timeline.js', 'src/ui/metrics-ui.js',
     'src/ui/settings-modal.js', 'src/ui/session-modal.js',
-    'src/ui/archive-modal.js'
+    'src/ui/archive-modal.js', 'src/ui/welcome-view.js',
+    'src/ui/selection-bar.js', 'src/ui/doc-status.js',
+    'src/ui/fact-card.js', 'src/ui/run-progress.js', 'src/ui/turn-rewind.js', 'src/ui/slash-menu.js'
+]
+const AGENT_PARTS = [
+    'src/core/agent.js', 'src/core/agent-guards.js', 'src/core/agent-compaction.js'
+]
+const TOOLS_PARTS = [
+    'src/core/tools.js', 'src/core/tool-schemas.js', 'src/core/batch-tx.js', 'src/core/tool-normalize.js'
 ]
 async function readUiSrc() {
     const out = []
@@ -99,6 +109,22 @@ async function readSheetSrc() {
     }
     return out.join('\n')
 }
+async function readAgentSrc() {
+    const out = []
+    for (const rel of AGENT_PARTS) {
+        const r = await get('/' + rel)
+        if (r.status === 200) out.push(r.text)
+    }
+    return out.join('\n')
+}
+async function readToolsSrc() {
+    const out = []
+    for (const rel of TOOLS_PARTS) {
+        const r = await get('/' + rel)
+        if (r.status === 200) out.push(r.text)
+    }
+    return out.join('\n')
+}
 
 /* 0) dist 必须与源码同步
  *
@@ -110,14 +136,20 @@ console.log('\n[0] dist 与源码同步')
 const SYNC_FILES = [
     'src/ui/taskpane.js', 'src/ui/timeline.js', 'src/ui/metrics-ui.js',
     'src/ui/settings-modal.js', 'src/ui/session-modal.js',
-    'src/ui/archive-modal.js',
+    'src/ui/archive-modal.js', 'src/ui/welcome-view.js',
+    'src/ui/selection-bar.js', 'src/ui/doc-status.js',
+    'src/ui/fact-card.js', 'src/ui/run-progress.js', 'src/ui/turn-rewind.js', 'src/ui/slash-menu.js',
     'src/ui/taskpane.css', 'src/ui/taskpane.html',
-    'src/core/agent.js', 'src/core/sheet.js', 'src/core/tools.js',
-    'src/core/checkpoints.js',
+    'src/core/agent.js', 'src/core/agent-guards.js', 'src/core/agent-compaction.js',
+    'src/core/sheet.js', 'src/core/tools.js', 'src/core/tool-schemas.js', 'src/core/batch-tx.js', 'src/core/tool-normalize.js',
+    'src/core/checkpoints.js', 'src/core/http-client.js',
     'src/core/sheet/base.js', 'src/core/sheet/read.js',
+    'src/core/sheet/backup.js', 'src/core/sheet/format.js',
     'src/core/sheet/write.js', 'src/core/sheet/formula.js',
     'src/core/sheet/audit.js', 'src/core/sheet/transform.js',
     'src/core/sheet/analyze.js', 'src/core/sheet/checkpoint.js',
+    'src/core/sheet/visual.js', 'src/core/sheet/link.js',
+    'src/core/word.js', 'src/core/word-tools.js',
     'src/core/llm.js', 'src/core/bridge.js', 'src/core/budget.js',
     'src/functions.js'
 ]
@@ -137,10 +169,13 @@ const REQUIRED = [
     '/index.html', '/main.js', '/manifest.xml', '/ribbon.xml',
     '/src/ui/ribbon.js', '/src/ui/taskpane.html', '/src/ui/taskpane.js', '/src/ui/timeline.js', '/src/ui/taskpane.css',
     '/src/ui/metrics-ui.js', '/src/ui/settings-modal.js', '/src/ui/session-modal.js', '/src/ui/archive-modal.js',
-    '/src/core/sheet.js', '/src/core/sheet/audit.js', '/src/core/sheet/transform.js', '/src/core/sheet/analyze.js',
-    '/src/core/sheet/checkpoint.js', '/src/core/checkpoints.js',
-    '/src/core/agent.js', '/src/core/budget.js', '/src/core/skills.js',
-    '/src/core/tools.js', '/src/core/llm.js', '/src/core/bridge.js', '/src/core/config.js',
+    '/src/ui/welcome-view.js', '/src/ui/selection-bar.js', '/src/ui/doc-status.js',
+    '/src/ui/fact-card.js', '/src/ui/run-progress.js', '/src/ui/turn-rewind.js', '/src/ui/slash-menu.js',
+    '/src/core/sheet.js', '/src/core/sheet/backup.js', '/src/core/sheet/format.js', '/src/core/sheet/audit.js', '/src/core/sheet/transform.js', '/src/core/sheet/analyze.js',
+    '/src/core/sheet/checkpoint.js', '/src/core/sheet/visual.js', '/src/core/sheet/link.js', '/src/core/checkpoints.js', '/src/core/http-client.js',
+    '/src/core/word.js', '/src/core/word-tools.js',
+    '/src/core/agent.js', '/src/core/agent-guards.js', '/src/core/agent-compaction.js', '/src/core/budget.js', '/src/core/skills.js',
+    '/src/core/tools.js', '/src/core/tool-schemas.js', '/src/core/batch-tx.js', '/src/core/tool-normalize.js', '/src/core/llm.js', '/src/core/bridge.js', '/src/core/config.js',
     '/images/agent.svg', '/images/formula.svg', '/images/api.svg'
 ]
 for (const p of REQUIRED) {
@@ -255,7 +290,8 @@ if (esbuild) {
         '/src/ui/ribbon.js',
         '/src/core/sheet.js', '/src/core/sheet/audit.js',
         '/src/core/sheet/transform.js', '/src/core/sheet/analyze.js',
-        '/src/core/sheet/checkpoint.js', '/src/core/checkpoints.js',
+        '/src/core/sheet/checkpoint.js', '/src/core/sheet/visual.js', '/src/core/sheet/link.js', '/src/core/checkpoints.js', '/src/core/http-client.js',
+        '/src/core/word.js', '/src/core/word-tools.js',
         '/src/core/agent.js', '/src/core/budget.js',
         '/src/core/skills.js', '/src/core/tools.js', '/src/core/llm.js',
         '/src/core/bridge.js', '/src/core/config.js', '/src/core/session.js'
@@ -431,7 +467,7 @@ ck('正文先转义再排版（模型输出里的 HTML 不会被解析）',
 ck('表格与代码块都能独立成块渲染',
     /md-table/.test(mdSrc) && /code-block/.test(mdSrc) && /code-copy/.test(mdSrc))
 ck('taskpane 用 mdRender 渲染助手正文（不再只认行内 code）',
-    /import \{ mdRender, decodeEntities \} from '\.\/md\.js'/.test(jsSrc) &&
+    /import \{[^}]*\bmdRender\b[^}]*\bdecodeEntities\b[^}]*\} from '\.\/md\.js'/.test(jsSrc) &&
     /mdRender\(res\.reply/.test(jsSrc) && /mdRender\(streamText\)/.test(jsSrc))
 ck('旧会话里转义过的纯文本会补一次排版（不做数据迁移）',
     /function restoreHtml\(/.test(jsSrc) && /decodeEntities\(raw\)/.test(jsSrc))
@@ -488,17 +524,18 @@ ck('摘要文案与折叠判定在 trace.js，预览页复用同一份',
  * 恢复时只给断点摘要，由模型先读一遍现状再决定怎么继续。
  */
 ck('每步执行都记进断点（工具名 + 地址 + 成败）',
-    /recordRunStep\(ev\.name, ev\.args, ev\.result\)/.test(jsSrc) &&
+    /recordRunStep\(ev\.name, ev\.args, r, isMut\)/.test(jsSrc) &&
     /function recordRunStep/.test(jsSrc))
 ck('断点只存摘要，不存工具返回值（几十步也只有几 KB）',
     /run\.steps\.push\(\{\s*[\s\S]{0,80}?tool:/.test(jsSrc) &&
     !/run\.steps\.push\([\s\S]{0,200}?result/.test(jsSrc))
-ck('任务正常结束会封口（只有关页面/刷新才留 done:false）',
-    /function sealRun/.test(jsSrc) && /sealRun\(\)/.test(jsSrc))
+ck('任务正常结束会封口（中断/失败/超轮次保留 done:false 可续跑）',
+    /function finalizeRun/.test(jsSrc) && /finalizeRun\(/.test(jsSrc) &&
+    /run\.done\s*=\s*next\s*===\s*'completed'/.test(jsSrc))
 ck('恢复时先读现状再动手，不拿旧计划硬改',
-    /function resumeBrief/.test(jsSrc) &&
-    /请先读一遍相关区域确认当前状态/.test(jsSrc) &&
-    /已经成功的写入不要重复做/.test(jsSrc))
+    /function buildResumePrompt/.test(jsSrc) &&
+    /请先读取相关区域核对当前/.test(jsSrc) &&
+    /不要重复执行/.test(jsSrc))
 ck('中断卡片带「接着做」入口，且样式走变量',
     /data-act="resume"/.test(jsSrc) && /\.recover-card \{/.test(cssSrc) &&
     /\.recover-h \{/.test(cssSrc))
@@ -517,7 +554,7 @@ ck('思考存档是裸 details，恢复时补回 .msg.think 外壳',
  */
 console.log('\n[11c] 多簿与批量计算')
 const paySheetSrc = await readSheetSrc()
-const payAgentSrc = (await get('/src/core/agent.js')).text
+const payAgentSrc = await readAgentSrc()
 ck('多簿上下文列出表名而非只有数量', /briefSheets\(b\)/.test(paySheetSrc))
 ck('循环引用提示点明「跨表必须带表名」', /跨表取数[\s\S]{0,30}必须带表名/.test(paySheetSrc))
 ck('提示把多个 calculate 装进一次 batch', /把几十个 calculate 装进/.test(payAgentSrc))
@@ -535,13 +572,13 @@ ck('提示中间辅助表用完就删', /辅助表[\s\S]{0,20}用完就删/.test
  * ------------------------------------------------------------------ */
 console.log('\n[12] 空正文救援契约')
 {
-    const agentSrc = (await get('/src/core/agent.js')).text
+    const agentSrc = await readAgentSrc()
     ck('空正文会被识别为「没交卷」而不是正常结束', /const blankReply = !finalReply\.trim\(\)/.test(agentSrc))
     ck('空正文会重做一次并明确要求直接产出',
         /只输出了思考过程/.test(agentSrc) && /emptyRescues < 1/.test(agentSrc),
         '缺少重做指令或次数上限')
     ck('重做时提高输出上限（否则再想一遍又吃光）',
-        /boostTokens = Math\.min\(Math\.max\(base \* 2, 8192\)/.test(agentSrc),
+        /boostTokens = Math\.min\(Math\.max\(base \* 2, (?:8192|16384)\)/.test(agentSrc),
         '缺少 boostTokens 计算')
     ck('重做这件事会通知界面', /type: 'notice'/.test(agentSrc))
     ck('最终兜底绝不返回空串（把思考末尾交出去）',
@@ -584,9 +621,9 @@ ck('预览模式有独立提示（不误导成「服务没起」）', /预览模
 console.log('\n[16] 实测迭代契约')
 {
     const llmSrc = (await get('/src/core/llm.js')).text
-    const agentSrc = (await get('/src/core/agent.js')).text
+    const agentSrc = await readAgentSrc()
     const sheetSrc = await readSheetSrc()
-    const toolsSrc = (await get('/src/core/tools.js')).text
+    const toolsSrc = await readToolsSrc()
     const bridgeSrc = (await get('/src/core/bridge.js')).text
 
     // value 不声明类型时，模型会把它序列化成字符串（每次多付 20%+ token）
@@ -603,7 +640,7 @@ console.log('\n[16] 实测迭代契约')
         /sheetMeta/.test(sheetSrc) && /used = `\$\{cellRef\(1, 1\)\}/.test(sheetSrc))
     ck('list_sheets 返回首行预览', /head = headPreview\(ws, b\)/.test(sheetSrc))
     // 系统提示里的表清单也带表头：模型不必先读一眼才知道有哪几列
-    ck('系统提示表清单带表头', /｜表头：\$\{head\.text\}/.test(sheetSrc))
+    ck('系统提示表清单带表头（含表头行号）', /｜表头行\$\{hRowNum\}：\$\{head\.text\}/.test(sheetSrc))
     /*
      * 表头预览必须覆盖到宽表的后半段，且中间空列不能挤掉后面的列。
      *
@@ -637,7 +674,7 @@ console.log('\n[16] 实测迭代契约')
      * 929 行 × 3 列 = 2787 次跨进程 Value2，真机撞 15 秒超时直接失败。
      */
     ck('去重：无公式时走整块写回',
-        /hasFormula/.test(sheetSrc) && /Value2 = out/.test(sheetSrc))
+        /hasFormula/.test(sheetSrc) && /Value2 = (?:isSingle \? [^\n]+ : )?out/.test(sheetSrc))
     // batch 汇总公式体检，省掉「写完了再读一遍验证」
     ck('batch 汇总公式体检', /formulaCheck/.test(toolsSrc) && /formulaCheckNote/.test(toolsSrc))
     // headless 环境不支持快照时给出可执行提示，而不是 JS TypeError
@@ -651,9 +688,9 @@ console.log('\n[16] 实测迭代契约')
  * ------------------------------------------------------------------ */
 console.log('\n[15] 省轮次契约')
 {
-    const toolsSrc = (await get('/src/core/tools.js')).text
+    const toolsSrc = await readToolsSrc()
     const sheetSrc = await readSheetSrc()
-    const agentSrc = (await get('/src/core/agent.js')).text
+    const agentSrc = await readAgentSrc()
     const budgetSrc = (await get('/src/core/budget.js')).text
     const llmSrc = (await get('/src/core/llm.js')).text
 
@@ -663,7 +700,7 @@ console.log('\n[15] 省轮次契约')
     ck('batch 每项 required 含 tool 与 args',
         /required:\s*\['tool',\s*'args'\]/.test(toolsSrc))
     ck('batch 接受单个对象并自动包成数组',
-        /operations = \[operations\]/.test(toolsSrc) && /autoWrapped/.test(toolsSrc))
+        (/operations = \[operations\]/.test(toolsSrc) || /parseBatchOps\(raw\)/.test(toolsSrc)) && /autoWrapped/.test(toolsSrc))
     ck('batch 会把 JSON 字符串形式的 operations 结构化',
         /typeof operations === 'string'/.test(toolsSrc) && /JSON\.parse\(t\)/.test(toolsSrc))
     ck('自动包裹会明确告知调用方', /autoWrapNote/.test(toolsSrc))
@@ -718,7 +755,7 @@ console.log('\n[15] 省轮次契约')
     ck('输出上限默认 16384', /maxTokens: 16384/.test(llmSrc))
     // 注意：这里断言的是「有这段逻辑」，不要求匹配源码里的正则字面量（那样太脆）
     ck('上游拒绝 max_tokens 时自动折半重试',
-        /const tooBig = res\.status === 400/.test(llmSrc) && /lastLimitNote/.test(llmSrc))
+        /retryableBadRequestBody|const tooBig =/.test(llmSrc) && /lastLimitNote/.test(llmSrc))
     ck('降级这件事会告知用户', /takeLimitNote/.test(agentSrc) && /takeLimitNote/.test(llmSrc))
 }
 
@@ -730,9 +767,10 @@ console.log('\n[15] 省轮次契约')
  * ------------------------------------------------------------------ */
 console.log('\n[15b] 多表批处理契约')
 {
-    const toolsSrc = (await get('/src/core/tools.js')).text
+    const toolsSrc = await readToolsSrc()
     const sheetSrc = await readSheetSrc()
-    const agentSrc = (await get('/src/core/agent.js')).text
+    const agentSrc = await readAgentSrc()
+    const skillsSrc = (await get('/src/core/skills.js')).text
     const blocksSrc = (await get('/src/core/blocks.js')).text
 
     // ① 广播写入
@@ -781,18 +819,13 @@ console.log('\n[15b] 多表批处理契约')
     ck('list_sheets 提供 blocks 模式', /name:\s*'list_sheets'[\s\S]{0,500}blocks:/.test(toolsSrc))
     ck('清空时移除块登记', /forgetBlocks\(/.test(sheetSrc))
 
-    // ⑦ 提示词与新能力一致
+    // ⑦ 提示词与新能力一致（常驻提示词只点名 ALWAYS_ON 工具，按需工具如 paste_values 归入 skills.js）
     ck('提示词教了广播写入', /write_range\(\{sheets:/.test(agentSrc))
     ck('提示词教了 analyze_sheet', /analyze_sheet\(\{sheets:/.test(agentSrc))
-    ck('提示词教了 list_blocks', /list_blocks/.test(agentSrc) && /name:\s*'list_blocks'/.test(toolsSrc))
+    ck('提示词教了已写块查询（list_sheets blocks / list_blocks）',
+        /list_sheets\(\{blocks:true\}\)/.test(agentSrc) && /name:\s*'list_blocks'/.test(toolsSrc))
     ck('提示词提醒 header 绝对行号 / merge+2', /header 写绝对行号/.test(agentSrc) && /merge\+2/.test(agentSrc))
-    /*
-     * 提示词要教「核对」与「固化值」这两件事。
-     * 注意不能要求 backup:false —— write_range 并不接受这个参数，
-     * 真正支持它的是 paste_values / sort_range / filter_to_sheet；
-     * 在提示词里笼统写 backup:false 会让模型把它传给 write_range 而报错。
-     */
-    ck('提示词提醒 verify 与固化值', /verify:true/.test(agentSrc) && /paste_values/.test(agentSrc))
+    ck('提示词提醒 verify 且技能教了固化值', /verify:true/.test(agentSrc) && /paste_values/.test(skillsSrc))
 
     /*
      * 「35 行」不等于「35 个人」。
@@ -859,6 +892,55 @@ console.log('\n[15b] 多表批处理契约')
         ck(`快捷切模型/高危确认控件 ${id} 存在`, domIds.has(id))
     }
     ck('tools.js 导出 isDestructiveCall 识别高危操作', /export function isDestructiveCall\(/.test(toolsSrc))
+
+    /* 15) 开源规范、标准 SKILL 与图表/透视表契约 */
+    console.log('\n[15] 开源规范与图表/透视表契约')
+    ck('仓库根目录包含 MIT LICENSE', existsSync(join(__dirname, '..', 'LICENSE')))
+    ck('仓库包含标准 SKILL.md 指南', existsSync(join(__dirname, '..', 'skills', 'wps-sheet-agent', 'SKILL.md')))
+    ck('visual.js 导出 manageChart / manageImage 与 createPivot',
+        /export function manageChart\(/.test(sheetSrc) &&
+        /export function manageImage\(/.test(sheetSrc) &&
+        /export function createPivot\(/.test(sheetSrc))
+    const bridgeSrc = (await get('/src/core/bridge.js')).text
+    ck('bridge.js 注册 manage_chart / manage_image 与 create_pivot',
+        /this\.on\('manage_chart'/.test(bridgeSrc) &&
+        /this\.on\('manage_image'/.test(bridgeSrc) &&
+        /this\.on\('create_pivot'/.test(bridgeSrc))
+    ck('tools.js 包含 manage_image schema', /name:\s*'manage_image'/.test(toolsSrc))
+
+    /* 16) WPS 文字（Word）双宿主 Agent 与跨应用协同契约 */
+    console.log('\n[16] WPS 文字（Word）双宿主 Agent 契约')
+    const wordSubdir = ['base.js', 'doc.js', 'edit.js', 'layout.js', 'objects.js', 'review.js']
+    const wordSrc = [
+        (await get('/src/core/word.js')).text,
+        ...(await Promise.all(wordSubdir.map(async (f) => (await get(`/src/core/word/${f}`)).text)))
+    ].join('\n')
+    const wordToolsSrc = (await get('/src/core/word-tools.js')).text
+    const regSrc = await readFile(join(__dirname, 'register.js'), 'utf8')
+    ck('register.js 同时支持表格(et)与文字(wps)双宿主注册',
+        (/type="et"/.test(regSrc) || /PLUGIN_TYPE\s*=\s*'et'/.test(regSrc)) && /type="wps"/.test(regSrc) && /WpsWordAgent/.test(regSrc))
+    ck('word.js 导出全部核心与五轮增强接口',
+        ['docInfo', 'readDoc', 'readRange', 'findPositions', 'manageDoc', 'replaceRange', 'smartFillField',
+            'manageLists', 'insertWordTable', 'manageWordTable', 'manageBookmarks', 'insertImage',
+            'manageHyperlinks', 'manageNotes', 'manageCaptions', 'formatTextRange', 'copyFormat',
+            'setPageSetup', 'manageHeaderFooter', 'applyDocPreset', 'insertBreak', 'insertToc',
+            'updateFields', 'proofreadDoc', 'trackChanges', 'manageComments', 'undoDoc', 'auditDoc',
+            'captureDocCheckpoint'].every((fn) => new RegExp(`export function ${fn}\\(`).test(wordSrc)))
+    ck('word-tools.js 导出 createWordAgentOptions 与完整工具链',
+        /export function createWordAgentOptions\(/.test(wordToolsSrc) &&
+        ['pull_sheet_data', 'insert_break', 'insert_toc', 'undo_doc', 'manage_doc', 'find_positions',
+            'replace_range', 'smart_fill_field', 'set_page_setup', 'manage_header_footer',
+            'apply_doc_preset', 'manage_word_table', 'manage_bookmarks', 'insert_image',
+            'manage_hyperlinks', 'manage_notes', 'proofread_doc', 'track_changes', 'manage_comments']
+            .every((tn) => wordToolsSrc.includes(tn)))
+    ck('bridge.js 注册全部 Word 桥接操作',
+        /registerWordOps\(/.test(bridgeSrc) &&
+        ['word_read', 'word_read_range', 'word_find_positions', 'word_manage_doc', 'word_replace_range',
+            'word_smart_fill', 'word_lists', 'word_table_manage', 'word_bookmarks', 'word_image',
+            'word_hyperlinks', 'word_notes', 'word_captions', 'word_format_text', 'word_copy_format',
+            'word_preset', 'word_page_setup', 'word_header_footer', 'word_break', 'word_toc',
+            'word_update_fields', 'word_proofread', 'word_track_changes', 'word_comments',
+            'word_undo', 'word_undo_list'].every((op) => bridgeSrc.includes(`this.on('${op}'`)))
 }
 
 server.close()

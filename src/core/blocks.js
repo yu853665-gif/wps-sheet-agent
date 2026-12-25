@@ -406,9 +406,21 @@ export async function listBlocksDurable(opt = {}) {
          * 按全集统计，不能拿 merged.blocks —— 那是 limit 截断后的前 40 条。
          * 实测 42 个块只报「总表.xlsx(40)」，用户会以为有 2 条丢了。
          */
+        // 先按 (book, id) 去重并保留最新记录，再应用 minutes 窗口过滤，确保 byBook 与 shapeList 同口径
+        const dedup = new Map()
+        for (const x of all) {
+            const b = x.book || local.book || '（未标注）'
+            const k = `${b}|${x.id}`
+            const prev = dedup.get(k)
+            if (!prev || (Number(x.at) || 0) >= (Number(prev.at) || 0)) dedup.set(k, x)
+        }
+        const since = Number(opt.minutes) > 0 ? Date.now() - Number(opt.minutes) * 60000 : 0
+        const scoped = [...dedup.values()].filter((x) => {
+            if (since && (Number(x.at) || 0) < since) return false
+            if (opt.sheet && x.sheet !== String(opt.sheet).trim()) return false
+            return true
+        })
         const byBook = new Map()
-        /* 统计必须与列表同口径：带了 sheet 过滤就只数那张表，否则会出现「2 条 vs 24 条」 */
-        const scoped = opt.sheet ? all.filter((x) => x.sheet === String(opt.sheet).trim()) : all
         for (const x of scoped) {
             const b = x.book || local.book || '（未标注）'
             byBook.set(b, (byBook.get(b) || 0) + 1)

@@ -193,6 +193,7 @@ function createElement(tag, doc) {
         set title(v) { this._attrs.set('title', String(v ?? '')) },
         get children() { return this.childNodes.filter((n) => n.nodeType === 1) },
         get firstChild() { return this.childNodes[0] || null },
+        get firstElementChild() { return this.childNodes.find((n) => n.nodeType === 1) || null },
         setAttribute(k, v) {
             if (k === 'open') this._open = true
             else this._attrs.set(k, String(v ?? ''))
@@ -353,6 +354,8 @@ function flushRaf() {
 const { createTimeline } = await import('../src/ui/timeline.js')
 const { mdRender, decodeEntities } = await import('../src/ui/md.js')
 const { attachMetricsBar } = await import('../src/ui/metrics-ui.js')
+const { attachFactCard } = await import('../src/ui/fact-card.js')
+const { addUserMsgOps } = await import('../src/ui/turn-rewind.js')
 
 function makeHarness() {
     const root = doc.createElement('div')
@@ -392,6 +395,7 @@ function makeHarness() {
             addMsgOps(bubble)
             lastTurnBubble = bubble
         }
+        if (role === 'user') addUserMsgOps(bubble)
         chatEl.appendChild(wrap)
         if (persist) bubble._entry = recordMessage(role, String(html))
         return bubble
@@ -414,6 +418,7 @@ function makeHarness() {
         touchSession: () => {},
         restoreHtml,
         attachMetricsBar,
+        attachFactCard,
         autoScroll: () => {},
         scheduleScroll: () => {},
         bindFollow: () => {},
@@ -588,6 +593,101 @@ console.log('\n[ui-timeline] 前端流式与刷新重渲染 DOM 回归测试')
         chatEl.querySelectorAll('.msg.assistant').length === 0 &&
         h.getSession().messages.length === 0,
         `dom=${chatEl.querySelectorAll('.msg.assistant').length} saved=${h.getSession().messages.length}`)
+}
+
+// 7) 思考流节流与内存上限（60K）+ 收尾完整落盘
+{
+    const h = makeHarness()
+    const { timeline, chatEl } = h
+    timeline.resetTurn()
+    timeline.ensureThinkBlock(1, 'act')
+    timeline.appendThinking('思'.repeat(40000))
+    timeline.appendThinking('考'.repeat(40000))
+    timeline.endThinking()
+    const det = chatEl.querySelector('.msg.think details')
+    ck('appendThinking 将 _fullText 严格封顶在 60K 并在 endThinking 时收尾落盘',
+        !!det && det._fullText.length === 60000 && /80000 字/.test(det.querySelector('summary')?.textContent || ''),
+        `len=${det?._fullText?.length} sum=${det?.querySelector('summary')?.textContent}`)
+}
+
+// 8) toolHistoryTokens 缓存与内容/参数变更失效
+{
+    const { toolHistoryTokens } = await import('../src/core/agent.js')
+    const msgA = { role: 'tool', content: '测试内容'.repeat(200) }
+    const msgB = { role: 'assistant', content: null, tool_calls: [{ id: '1', function: { name: 'write_range', arguments: '{"address":"A1","value":"hello"}' } }] }
+    const t1 = toolHistoryTokens([msgA, msgB])
+    const t2 = toolHistoryTokens([msgA, msgB])
+    msgA.content = '短'
+    const t3 = toolHistoryTokens([msgA, msgB])
+    msgB.tool_calls[0].function.arguments = '{"address":"A1","value":"' + 'x'.repeat(400) + '"}'
+    msgB._tokCallsVal = undefined
+    const t4 = toolHistoryTokens([msgA, msgB])
+    ck('toolHistoryTokens 命中缓存一致且在 content/args 变更后精准重算',
+        t1 === t2 && t3 < t1 && t4 > t3,
+        `t1=${t1} t2=${t2} t3=${t3} t4=${t4}`)
+}
+
+// 9) 工具事实回执卡挂在 .bubble 正上方 + 刷新重渲染保留
+{
+    const h = makeHarness()
+    const { chatEl } = h
+    const b = h.appendMsg('assistant', '<p>已完成写入</p>')
+    const fact = {
+        host: 'sheet',
+        totalCalls: 2,
+        readCalls: 1,
+        writeCalls: 1,
+        failedCalls: 0,
+        hasWrites: true,
+        modifiedTargets: [{ tool: 'write_range', label: '写入 主表!A1:B2（4 格）' }],
+        backups: ['_备份_主表_1'],
+        verifications: [{ tool: 'verify_text_claims', status: 'unverified', label: '0 处一致，1 处没比对' }],
+        warnings: ['测试告警'],
+        contradictions: [{ tool: 'verify_text_claims', issue: 'overclaim_verified', note: '把没比对说成已核验' }],
+        severity: 'danger'
+    }
+    let touched = 0
+    attachFactCard(b, fact, () => { touched++ })
+    const msgWrap = b.parentElement
+    const firstIsFact = msgWrap.children[0]?.classList?.contains('fact-card')
+    const secondIsBubble = msgWrap.children[1]?.classList?.contains('bubble')
+    const notInBubble = !b.innerHTML.includes('fact-card')
+    ck('attachFactCard 将 .fact-card 插在 .bubble 正上方且不污染正文 HTML',
+        firstIsFact && secondIsBubble && notInBubble && touched === 1,
+        `first=${msgWrap.children[0]?.className} second=${msgWrap.children[1]?.className} touched=${touched}`)
+
+    h.reload()
+    const reloadedMsg = chatEl.querySelectorAll('.msg.assistant')[0]
+    ck('会话刷新重渲染后工具事实回执卡仍在 .bubble 上方且保留危险级别',
+        !!reloadedMsg &&
+        reloadedMsg.children[0]?.classList?.contains('fact-card') &&
+        reloadedMsg.children[0]?.getAttribute('data-fact-severity') === 'danger' &&
+        reloadedMsg.children[1]?.classList?.contains('bubble') &&
+        reloadedMsg.children[0]?.innerHTML.includes('回执冲突'),
+        `children=${reloadedMsg?.children?.map((c) => c.className).join(',')}`)
+}
+
+// 10) 用户消息挂载「撤销到此处」操作条（不污染 .bubble）+ 刷新重渲染保留 _entry
+{
+    const h = makeHarness()
+    const { chatEl } = h
+    const ub = h.appendMsg('user', '帮我统计各省')
+    ub._entry.rewind = { prompt: '帮我统计各省', checkpointId: 'cp_u1', doc: 'a.xlsx' }
+    const msgWrap = ub.parentElement
+    const ops = msgWrap.querySelector('.msg-ops.user-ops')
+    const rewindBtn = msgWrap.querySelector('[data-act="rewind-turn"]')
+    ck('用户消息渲染 .msg-ops.user-ops 与「撤销到此处」按钮且不污染 .bubble',
+        !!ops && !!rewindBtn && !ub.innerHTML.includes('rewind-turn'),
+        `ops=${!!ops} btn=${!!rewindBtn}`)
+
+    h.reload()
+    const reloadedUser = chatEl.querySelectorAll('.msg.user')[0]
+    const reloadedBubble = reloadedUser?.querySelector('.bubble')
+    ck('会话刷新重渲染后用户消息恢复 _entry 引用与「撤销到此处」按钮',
+        !!reloadedBubble?._entry &&
+        reloadedBubble._entry.rewind?.checkpointId === 'cp_u1' &&
+        !!reloadedUser.querySelector('[data-act="rewind-turn"]'),
+        `entry=${JSON.stringify(reloadedBubble?._entry?.rewind)}`)
 }
 
 console.log('\n' + '='.repeat(46))

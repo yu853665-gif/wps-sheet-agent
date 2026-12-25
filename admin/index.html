@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>WPS 表格 Agent · 控制台</title>
+<title>WPS Office Agent · 双宿主控制台</title>
 <style>
     :root {
         --bg: #f6f7f9;
@@ -163,6 +163,15 @@
     }
     button.act:hover { border-color: #d0d7de; background: #f9fafb; }
     button.act:active { transform: translateY(1px); }
+    button.act:disabled { opacity: .55; cursor: not-allowed; }
+    button.act.primary { border-color: #cfe8d8; color: var(--ok); background: #f2fbf5; }
+    button.act.primary:hover { background: #e6f7ec; }
+    button.act.danger { border-color: #f3d2d0; color: var(--err); background: #fdf4f3; }
+    button.act.danger:hover { background: #fbe7e5; }
+    .card-head-actions { margin-left: auto; display: flex; gap: 8px; align-items: center; }
+    .svc-msg { margin-top: 10px; font-size: 12px; color: var(--muted); }
+    .svc-msg.ok { color: var(--ok); }
+    .svc-msg.err { color: var(--err); }
     pre.out {
         margin: 10px 0 0;
         background: #0d1117;
@@ -195,14 +204,27 @@
     .topband .kv > div { min-width: 0; }
     .kv .k { color: var(--muted); }
     .kv .v { font-family: ui-monospace, Consolas, monospace; word-break: break-all; }
+    .host-tabs { display: inline-flex; gap: 4px; margin-left: auto; }
+    .htab {
+        font-size: 11.5px; padding: 2px 9px; border-radius: 999px;
+        border: 1px solid var(--line); background: #fff; color: var(--muted); cursor: pointer;
+    }
+    .htab.active { background: var(--accent); color: #fff; border-color: var(--accent); }
+    .clients-list { margin-top: 8px; display: flex; flex-wrap: wrap; gap: 6px; }
+    .client-chip {
+        font-size: 11.5px; padding: 3px 9px; border-radius: 6px;
+        border: 1px solid var(--line); background: #f9fafb; font-family: ui-monospace, Consolas, monospace;
+    }
+    .client-chip.et { border-color: #cfe8d8; background: #f2fbf5; color: var(--ok); }
+    .client-chip.wps { border-color: #c8dcf8; background: #f0f6ff; color: #1d4ed8; }
 </style>
 </head>
 <body>
 
 <header>
     <div>
-        <h1>WPS 表格 Agent · 控制台</h1>
-        <div class="sub">本地服务 / 加载项桥接 / 功能目录 / 实时操作日志</div>
+        <h1>WPS Office Agent · 双宿主控制台</h1>
+        <div class="sub">表格 ET + 文字 WPS / 桥接状态 / 存档统计 / 功能目录 / 实时操作日志</div>
     </div>
     <div class="pills" id="pills">
         <span class="pill">连接中…</span>
@@ -212,9 +234,17 @@
 <!-- 状态通栏：不管窗口多窄，第一屏就能看到服务和加载项是否正常 -->
 <div class="topband">
     <section class="card">
-        <h2>服务状态</h2>
+        <h2>
+            服务状态
+            <span class="card-head-actions">
+                <button class="act primary" id="btnRestartSvc" title="平滑重启本地服务进程（单实例安全）">重启服务</button>
+                <button class="act danger" id="btnStopSvc" title="停止本地服务与看门狗，不会自动复活">停止服务</button>
+            </span>
+        </h2>
         <div class="body">
             <div class="kv" id="statusKv"></div>
+            <div class="clients-list" id="clientsList" hidden></div>
+            <div class="svc-msg" id="svcMsg" hidden></div>
         </div>
     </section>
 </div>
@@ -222,7 +252,13 @@
 <main>
     <!-- 左：功能目录 -->
     <section class="card">
-        <h2>Agent 工具 <span class="count" id="toolCount"></span></h2>
+        <h2>
+            Agent 工具 <span class="count" id="toolCount"></span>
+            <span class="host-tabs" id="toolTabs">
+                <button class="htab active" type="button" data-tool-host="et">表格 ET</button>
+                <button class="htab" type="button" data-tool-host="wps">文字 WPS</button>
+            </span>
+        </h2>
         <div class="body" id="tools">
             <p class="hint">加载中…</p>
         </div>
@@ -231,22 +267,44 @@
     <!-- 右：快捷操作 / 接口 / 日志 -->
     <div>
         <section class="card" style="margin-bottom:18px">
-            <h2>快捷操作</h2>
+            <h2>
+                快捷操作
+                <span class="host-tabs" id="actTabs">
+                    <button class="htab active" type="button" data-act-host="et">表格 ET</button>
+                    <button class="htab" type="button" data-act-host="wps">文字 WPS</button>
+                </span>
+            </h2>
             <div class="body">
-                <div class="actions">
+                <div class="actions" id="actionsEt">
                     <button class="act" data-act="sheets">列出工作表</button>
                     <button class="act" data-act="head">读当前表首 20 行</button>
                     <button class="act" data-act="profile">列画像</button>
                     <button class="act" data-act="context">工作簿结构</button>
                     <button class="act" data-act="probe">真机能力探测</button>
-                    <button class="act" data-act="reload">重载面板</button>
+                    <button class="act" data-act="reload">重载表格面板</button>
+                </div>
+                <div class="actions" id="actionsWps" hidden>
+                    <button class="act" data-act="w_info">文档信息</button>
+                    <button class="act" data-act="w_context">文档上下文</button>
+                    <button class="act" data-act="w_audit">文档体检</button>
+                    <button class="act" data-act="w_sections">分节与页眉页脚</button>
+                    <button class="act" data-act="w_read">读取前 20 段</button>
+                    <button class="act" data-act="w_reload">重载文字面板</button>
                 </div>
                 <pre class="out" id="out">点上面任一按钮，结果会显示在这里。</pre>
             </div>
         </section>
 
         <section class="card" style="margin-bottom:18px">
-            <h2>REST 接口 <span class="count" id="restCount"></span></h2>
+            <h2>
+                REST 接口 <span class="count" id="restCount"></span>
+                <span class="host-tabs" id="restTabs">
+                    <button class="htab active" type="button" data-rest-filter="all">全部</button>
+                    <button class="htab" type="button" data-rest-filter="et">表格</button>
+                    <button class="htab" type="button" data-rest-filter="wps">文字</button>
+                    <button class="htab" type="button" data-rest-filter="sys">系统</button>
+                </span>
+            </h2>
             <div class="body">
                 <table id="restTable">
                     <thead><tr><th>方法</th><th>路径</th><th>作用</th></tr></thead>
@@ -256,7 +314,14 @@
         </section>
 
         <section class="card">
-            <h2>实时操作日志 <span class="count" id="opCount"></span></h2>
+            <h2>
+                实时操作日志 <span class="count" id="opCount"></span>
+                <span class="host-tabs" id="opTabs">
+                    <button class="htab active" type="button" data-op-filter="all">全部</button>
+                    <button class="htab" type="button" data-op-filter="et">表格</button>
+                    <button class="htab" type="button" data-op-filter="wps">文字</button>
+                </span>
+            </h2>
             <div class="body">
                 <p class="hint" style="margin:0 0 8px">
                     服务端记录每个桥接操作的耗时。没有 <code>[op]</code> 行＝请求没到加载项；
@@ -279,6 +344,7 @@
 const $ = (id) => document.getElementById(id)
 const esc = (s) => String(s == null ? '' : s)
     .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;')
 
 async function api(path, body) {
     const opt = body === undefined
@@ -306,35 +372,164 @@ async function refreshStatus() {
         const r = h.result || h
         const uptime = r.uptime == null ? '?' : (r.uptime > 120 ? `${Math.round(r.uptime / 60)} 分钟` : `${r.uptime} 秒`)
         const clients = r.clients || 0
+        const etCount = Number(r.etConnected) || 0
+        const wpsCount = Number(r.wpsConnected) || 0
 
         pills.innerHTML = [
             `<span class="pill ok">服务 <b>在线</b></span>`,
-            `<span class="pill ${clients ? 'ok' : 'warn'}">加载项 <b>${clients ? '已连接' : '未连接'}</b></span>`,
+            `<span class="pill ${etCount ? 'ok' : 'warn'}">表格 ET <b>${etCount ? `${etCount} 已连` : '未连接'}</b></span>`,
+            `<span class="pill ${wpsCount ? 'ok' : 'warn'}">文字 WPS <b>${wpsCount ? `${wpsCount} 已连` : '未连接'}</b></span>`,
             `<span class="pill">运行 <b>${uptime}</b></span>`
         ].join('')
 
         const v = await api('/api/version')
+        const wdText = r.watchdogAlive
+            ? `PID ${r.watchdogPid}（守护中）`
+            : (r.watchdogPid ? `PID ${r.watchdogPid}（未存活）` : '未运行')
+        const cp = r.checkpoints || {}
+        const cpText = cp.total !== undefined
+            ? `共 ${cp.total}（表格 ${cp.sheet || 0} / 文字 ${cp.word || 0}）`
+            : '—'
         kv.innerHTML = `
-            <div class="k">进程 PID</div><div class="v">${esc(r.pid)}</div>
+            <div class="k">服务进程</div><div class="v">PID ${esc(r.pid)} · 端口 ${esc(r.port || 8787)}</div>
+            <div class="k">看门狗</div><div class="v">${esc(wdText)}</div>
             <div class="k">启动于</div><div class="v">${esc((r.startedAt || '').replace('T', ' ').slice(0, 19))}</div>
             <div class="k">源码指纹</div><div class="v">${esc((v.result || v).version || '-')}</div>
-            <div class="k">桥接连接</div><div class="v">${clients} 个${clients ? '' : '（在 WPS 里打开「表格 Agent」面板即可连接）'}</div>`
+            <div class="k">持久化存档</div><div class="v">${esc(cpText)}</div>
+            <div class="k">桥接连接</div><div class="v">${clients} 个（ET ${etCount} / WPS ${wpsCount}）</div>`
+
+        const cl = $('clientsList')
+        const states = Array.isArray(r.clientStates) ? r.clientStates : []
+        if (states.length) {
+            cl.hidden = false
+            cl.innerHTML = states.map((s) => {
+                const isW = s.appType === 'wps'
+                const label = isW
+                    ? `WPS · ${s.document || '未命名文档'}${s.paragraphs !== undefined ? `（${s.paragraphs} 段）` : ''}`
+                    : `ET · ${s.document || '未命名工作簿'}${Array.isArray(s.sheets) ? `（${s.sheets.length} 表）` : ''}`
+                return `<span class="client-chip ${isW ? 'wps' : 'et'}">${esc(label)}</span>`
+            }).join('')
+        } else {
+            cl.hidden = true
+            cl.innerHTML = ''
+        }
     } catch (e) {
         pills.innerHTML = `<span class="pill err">服务 <b>离线</b></span>`
-        kv.innerHTML = `<div class="k">错误</div><div class="v">${esc(e.message)}</div>`
+        kv.innerHTML = `<div class="k">状态</div><div class="v">已离线（如需启动，请双击项目根目录的 start.bat）</div>`
+        const cl = $('clientsList')
+        if (cl) { cl.hidden = true; cl.innerHTML = '' }
     }
 }
 
+function setSvcMsg(text, cls = '') {
+    const el = $('svcMsg')
+    if (!text) { el.hidden = true; el.textContent = ''; el.className = 'svc-msg'; return }
+    el.hidden = false
+    el.className = `svc-msg ${cls}`.trim()
+    el.textContent = text
+}
+
+$('btnRestartSvc').addEventListener('click', async () => {
+    const btn = $('btnRestartSvc')
+    const stopBtn = $('btnStopSvc')
+    btn.disabled = true
+    stopBtn.disabled = true
+    setSvcMsg('正在重启服务，请稍候…')
+    try {
+        let oldPid = null
+        try {
+            const h0 = await api('/health')
+            oldPid = (h0.result || h0).pid
+        } catch { /* ignore */ }
+
+        const res = await api('/api/service/restart', {})
+        if (res.ok === false) {
+            setSvcMsg(`重启失败：${res.error}`, 'err')
+            btn.disabled = false
+            stopBtn.disabled = false
+            return
+        }
+        setSvcMsg('已发送重启指令，正在等待新进程就绪…')
+        const deadline = Date.now() + 15000
+        let recovered = null
+        while (Date.now() < deadline) {
+            await new Promise((r) => setTimeout(r, 600))
+            try {
+                const h = await api('/health')
+                const r = h.result || h
+                if (r && r.ok && (!oldPid || r.pid !== oldPid)) {
+                    recovered = r
+                    break
+                }
+            } catch { /* 重启瞬间离线属正常 */ }
+        }
+        await refreshStatus()
+        if (recovered) {
+            setSvcMsg(`服务已重启完成（新进程 PID ${recovered.pid}）。`, 'ok')
+        } else {
+            setSvcMsg('等待超时，请刷新页面或运行 status.bat 检查状态。', 'err')
+        }
+    } catch (e) {
+        setSvcMsg(`重启请求异常：${e.message}`, 'err')
+    } finally {
+        btn.disabled = false
+        stopBtn.disabled = false
+    }
+})
+
+$('btnStopSvc').addEventListener('click', async () => {
+    if (!confirm('确定要停止本地服务吗？\n停止后 WPS 插件面板将断开连接，且不会自动复活。\n重新启动请双击项目根目录的 start.bat。')) return
+    const btn = $('btnStopSvc')
+    const restartBtn = $('btnRestartSvc')
+    btn.disabled = true
+    restartBtn.disabled = true
+    setSvcMsg('正在停止服务与看门狗…')
+    try {
+        const res = await api('/api/service/stop', {})
+        if (res.ok === false) {
+            setSvcMsg(`停止失败：${res.error}`, 'err')
+            btn.disabled = false
+            restartBtn.disabled = false
+            return
+        }
+        setTimeout(() => {
+            refreshStatus()
+            setSvcMsg('服务已停止。需要恢复时，请双击项目根目录的 start.bat。', 'ok')
+        }, 700)
+    } catch (e) {
+        setSvcMsg(`停止请求异常：${e.message}`, 'err')
+        btn.disabled = false
+        restartBtn.disabled = false
+    }
+})
+
 /* ---------------- 功能目录 ---------------- */
 
-/** 工具分组：按用途归类，别一口气列 23 个让人看花眼。 */
-const GROUPS = [
-    { title: '读取与查看', names: ['read_range', 'inspect_sheet', 'profile_range', 'find_cells', 'locate_extent', 'list_sheets'] },
-    { title: '写入与公式', names: ['write_range', 'set_formula', 'fill_formula', 'fill_series', 'paste_values', 'recalculate'] },
-    { title: '清洗与整理', names: ['replace_cells', 'remove_duplicates', 'set_filter', 'sort_range', 'insert_delete', 'copy_range'] },
-    { title: '版式与结构', names: ['format_range', 'merge_cells', 'auto_fit', 'freeze_panes', 'manage_sheet'] },
-    { title: '组合', names: ['batch'] }
+/** 工具分组：表格 ET 与文字 WPS 各自归类展示。 */
+const GROUPS_ET = [
+    { title: '读取与查看', names: ['read_range', 'inspect_sheet', 'profile_range', 'find_cells', 'locate_extent', 'list_sheets', 'audit_range'] },
+    { title: '写入与公式', names: ['write_range', 'set_formula', 'fill_formula', 'link_formulas', 'fill_series', 'paste_values', 'recalculate', 'calculate'] },
+    { title: '清洗与整理', names: ['replace_cells', 'remove_duplicates', 'set_filter', 'filter_to_sheet', 'sort_range', 'insert_delete', 'copy_range', 'coerce_numbers'] },
+    { title: '版式与结构', names: ['format_range', 'read_format', 'merge_cells', 'auto_fit', 'freeze_panes', 'manage_sheet'] },
+    { title: '图表与图像', names: ['manage_chart', 'manage_image', 'create_pivot'] },
+    { title: '跨应用与组合', names: ['word_bridge', 'analyze_sheet', 'reconcile', 'recheck', 'batch'] }
 ]
+
+const GROUPS_WPS = [
+    { title: '读取与检索', names: ['read_doc', 'read_range', 'search_doc', 'find_positions', 'manage_doc', 'audit_doc'] },
+    { title: '正文编辑与填表', names: ['insert_text', 'replace_paragraph', 'replace_range', 'replace_doc_text', 'delete_paragraphs', 'insert_heading', 'smart_fill_field', 'manage_lists'] },
+    { title: '排版与论文', names: ['format_paragraphs', 'format_text_range', 'copy_format', 'apply_doc_preset', 'format_thesis'] },
+    { title: '页面与目录', names: ['set_page_setup', 'manage_header_footer', 'get_section_outline', 'insert_break', 'insert_toc'] },
+    { title: '表格与富对象', names: ['read_word_table', 'insert_word_table', 'manage_word_table', 'manage_bookmarks', 'insert_image', 'manage_hyperlinks', 'manage_notes', 'manage_captions'] },
+    { title: '校对、审阅与撤销', names: ['proofread_doc', 'track_changes', 'manage_comments', 'undo_doc'] },
+    { title: '跨应用与组合', names: ['pull_sheet_data', 'batch'] }
+]
+
+let _featuresData = null
+let _toolHost = 'et'
+let _restFilter = 'all'
+let _opFilter = 'all'
+let _lastOpsData = null
 
 function exampleFor(tool) {
     const props = (tool.function.parameters && tool.function.parameters.properties) || {}
@@ -352,11 +547,14 @@ function exampleFor(tool) {
 }
 
 function renderTools(data) {
-    const tools = (data.result || data).tools || []
+    if (data) _featuresData = data
+    const payload = (_featuresData && (_featuresData.result || _featuresData)) || {}
+    const tools = _toolHost === 'wps' ? (payload.wordTools || []) : (payload.tools || [])
+    const groups = _toolHost === 'wps' ? GROUPS_WPS : GROUPS_ET
     const byName = new Map(tools.map((t) => [t.function.name, t]))
-    $('toolCount').textContent = `共 ${tools.length} 个`
+    $('toolCount').textContent = `${_toolHost === 'wps' ? '文字' : '表格'} · 共 ${tools.length} 个`
 
-    const html = GROUPS.map((g) => {
+    const html = groups.map((g) => {
         const items = g.names.map((n) => byName.get(n)).filter(Boolean)
         if (!items.length) return ''
         const cards = items.map((t) => {
@@ -379,8 +577,7 @@ function renderTools(data) {
         return `<div class="group"><p class="group-title">${esc(g.title)}</p>${cards}</div>`
     }).join('')
 
-    // 没归类的工具也列出来，避免以后新增工具「隐身」
-    const known = new Set(GROUPS.flatMap((g) => g.names))
+    const known = new Set(groups.flatMap((g) => g.names))
     const rest = tools.filter((t) => !known.has(t.function.name))
     const extra = rest.length
         ? `<div class="group"><p class="group-title">其它</p>${rest.map((t) => `
@@ -388,24 +585,36 @@ function renderTools(data) {
             <div class="desc">${esc(t.function.description || '')}</div></div>`).join('')}</div>`
         : ''
 
-    $('tools').innerHTML = html + extra
-    $('tools').addEventListener('click', (ev) => {
-        const btn = ev.target.closest('.copy')
-        if (!btn) return
-        const text = btn.getAttribute('data-copy')
-        navigator.clipboard?.writeText(text).then(() => {
-            btn.textContent = '已复制'
-            setTimeout(() => { btn.textContent = '复制示例' }, 1200)
-        }).catch(() => {
-            btn.textContent = '复制失败'
-            setTimeout(() => { btn.textContent = '复制示例' }, 1200)
-        })
+    $('tools').innerHTML = html + extra || '<p class="hint">暂无工具数据</p>'
+}
+
+$('tools').addEventListener('click', (ev) => {
+    const btn = ev.target.closest('.copy')
+    if (!btn) return
+    const text = btn.getAttribute('data-copy')
+    navigator.clipboard?.writeText(text).then(() => {
+        btn.textContent = '已复制'
+        setTimeout(() => { btn.textContent = '复制示例' }, 1200)
+    }).catch(() => {
+        btn.textContent = '复制失败'
+        setTimeout(() => { btn.textContent = '复制示例' }, 1200)
     })
+})
+
+function restKind(path) {
+    if (path.startsWith('/api/word/')) return 'wps'
+    if (path.startsWith('/api/sessions') || path.startsWith('/api/checkpoints') ||
+        path.startsWith('/api/service/') || path.startsWith('/api/version') ||
+        path.startsWith('/api/reload') || path === '/health' || path === '/status' ||
+        path === '/config' || path === '/log' || path === '/llm/chat') return 'sys'
+    return 'et'
 }
 
 function renderRest(data) {
-    const rest = (data.result || data).rest || []
-    $('restCount').textContent = `共 ${rest.length} 个`
+    if (data) _featuresData = data
+    const all = ((_featuresData && (_featuresData.result || _featuresData)) || {}).rest || []
+    const rest = _restFilter === 'all' ? all : all.filter((r) => restKind(r.path) === _restFilter)
+    $('restCount').textContent = `显示 ${rest.length} / ${all.length} 个`
     $('restTable').querySelector('tbody').innerHTML = rest.map((r) => `
         <tr>
             <td class="method ${esc(r.method)}">${esc(r.method)}</td>
@@ -425,7 +634,13 @@ async function runAction(act) {
         profile: ['/api/profile', { address: '' }],
         context: ['/api/context', {}],
         probe: ['/api/probe', {}],
-        reload: ['/api/reload', {}]
+        reload: ['/api/reload', { host: 'et' }],
+        w_info: ['/api/word/info', undefined],
+        w_context: ['/api/word/context', undefined],
+        w_audit: ['/api/word/audit', {}],
+        w_sections: ['/api/word/sections', undefined],
+        w_read: ['/api/word/read', { startPara: 1, endPara: 20 }],
+        w_reload: ['/api/reload', { host: 'wps' }]
     }
     const [path, body] = map[act]
     try {
@@ -442,33 +657,72 @@ async function runAction(act) {
 /* ---------------- 实时日志 ---------------- */
 
 function renderOps(data) {
-    const list = (data.result || data).lines || []
-    $('opCount').textContent = list.length ? `最近 ${list.length} 条` : ''
+    if (data) _lastOpsData = data
+    const all = ((_lastOpsData && (_lastOpsData.result || _lastOpsData)) || {}).lines || []
+    const list = _opFilter === 'all'
+        ? all
+        : all.filter((line) => _opFilter === 'wps' ? /\[op:wps\]|\(wps\)/i.test(line) : /\[op:et\]|\[op\]\s/i.test(line))
+    $('opCount').textContent = all.length ? `显示 ${list.length} / ${all.length} 条` : ''
     const ul = $('oplog')
     if (!list.length) {
-        ul.innerHTML = '<li class="hint">暂无操作记录（发起一次对话或调用一次接口就会出现）</li>'
+        ul.innerHTML = '<li class="hint">暂无匹配的操作记录</li>'
         return
     }
     ul.innerHTML = list.map((line) => {
-        // [op] read 3ms  address=...    /    [queue] sort 排在 1 个请求之后
-        const m = line.match(/\[op\]\s+(\S+)\s+(\d+)ms(.*)$/)
+        const m = line.match(/\[op(?::(\w+))?\]\s+(\S+)\s+(\d+)ms(.*)$/)
         if (m) {
-            const ms = Number(m[2])
+            const host = m[1] ? `[${m[1]}] ` : ''
+            const ms = Number(m[3])
             const cls = ms >= 5000 ? 'very' : (ms >= 1500 ? 'slow' : '')
-            return `<li><span class="ms ${cls}">${ms}ms</span><span>${esc(m[1])}${esc(m[3] || '')}</span></li>`
+            return `<li><span class="ms ${cls}">${ms}ms</span><span>${esc(host + m[2])}${esc(m[4] || '')}</span></li>`
         }
         return `<li><span class="ms"></span><span>${esc(line)}</span></li>`
     }).join('')
 }
 
-/* ---------------- 启动 ---------------- */
+/* ---------------- 标签切换与启动 ---------------- */
 
 $('pills').innerHTML = '<span class="pill">连接中…</span>'
 
-document.querySelector('.actions').addEventListener('click', (ev) => {
-    const btn = ev.target.closest('button.act')
-    if (btn) runAction(btn.dataset.act)
+$('toolTabs').addEventListener('click', (ev) => {
+    const btn = ev.target.closest('[data-tool-host]')
+    if (!btn) return
+    _toolHost = btn.dataset.toolHost || 'et'
+    for (const b of $('toolTabs').querySelectorAll('.htab')) b.classList.toggle('active', b === btn)
+    renderTools()
 })
+
+$('actTabs').addEventListener('click', (ev) => {
+    const btn = ev.target.closest('[data-act-host]')
+    if (!btn) return
+    const h = btn.dataset.actHost || 'et'
+    for (const b of $('actTabs').querySelectorAll('.htab')) b.classList.toggle('active', b === btn)
+    $('actionsEt').hidden = h !== 'et'
+    $('actionsWps').hidden = h !== 'wps'
+})
+
+$('restTabs').addEventListener('click', (ev) => {
+    const btn = ev.target.closest('[data-rest-filter]')
+    if (!btn) return
+    _restFilter = btn.dataset.restFilter || 'all'
+    for (const b of $('restTabs').querySelectorAll('.htab')) b.classList.toggle('active', b === btn)
+    renderRest()
+})
+
+$('opTabs').addEventListener('click', (ev) => {
+    const btn = ev.target.closest('[data-op-filter]')
+    if (!btn) return
+    _opFilter = btn.dataset.opFilter || 'all'
+    for (const b of $('opTabs').querySelectorAll('.htab')) b.classList.toggle('active', b === btn)
+    renderOps()
+})
+
+for (const box of [$('actionsEt'), $('actionsWps')]) {
+    box.addEventListener('click', (ev) => {
+        const btn = ev.target.closest('button.act')
+        if (btn) runAction(btn.dataset.act)
+    })
+}
 
 ;(async () => {
     try {

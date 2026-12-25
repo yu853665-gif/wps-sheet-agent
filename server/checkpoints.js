@@ -7,10 +7,10 @@
  */
 
 import {
-    existsSync, mkdirSync, readFileSync, writeFileSync, renameSync,
-    readdirSync, unlinkSync
+    existsSync, mkdirSync, readdirSync, unlinkSync
 } from 'node:fs'
 import { join } from 'node:path'
+import { writeJsonAtomic, readJson } from './utils.js'
 
 const INDEX_VERSION = 1
 const MAX_CHECKPOINTS = 40
@@ -20,24 +20,6 @@ function newCheckpointId() {
     const t = Date.now().toString(36)
     const r = Math.random().toString(36).slice(2, 7)
     return `cp_${t}_${r}`
-}
-
-function writeJsonAtomic(file, data) {
-    const tmp = `${file}.tmp`
-    writeFileSync(tmp, JSON.stringify(data), 'utf8')
-    renameSync(tmp, file)
-}
-
-function readJson(file) {
-    try {
-        if (!existsSync(file)) return null
-        const raw = readFileSync(file, 'utf8')
-        if (!raw.trim()) return null
-        const v = JSON.parse(raw)
-        return v && typeof v === 'object' ? v : null
-    } catch {
-        return null
-    }
 }
 
 export class CheckpointStore {
@@ -58,6 +40,23 @@ export class CheckpointStore {
         return join(this.root, `${id}.json`)
     }
 
+    /** 统计快照中真实公式数量（优先使用预计算字段）。 */
+    _countFormulas(cp) {
+        if (Number.isFinite(Number(cp.formulaCount)) && Number(cp.formulaCount) > 0) {
+            return Number(cp.formulaCount)
+        }
+        let n = 0
+        for (const sh of (Array.isArray(cp.sheets) ? cp.sheets : [])) {
+            for (const row of (Array.isArray(sh?.formulas) ? sh.formulas : [])) {
+                if (!Array.isArray(row)) continue
+                for (const c of row) {
+                    if (typeof c === 'string' && c.startsWith('=')) n++
+                }
+            }
+        }
+        return n
+    }
+
     /** 抽出轻量索引字段，绝不把 sheets 二维矩阵带进 index.json。 */
     _metaOf(cp) {
         const sheets = Array.isArray(cp.sheets) ? cp.sheets : []
@@ -66,6 +65,7 @@ export class CheckpointStore {
             : sheets.map((s) => String(s?.name || '')).filter(Boolean)
         return {
             id: String(cp.id),
+            kind: cp.kind === 'word' ? 'word' : 'sheet',
             label: String(cp.label || '工作簿存档').slice(0, 80),
             source: ['auto', 'manual', 'pre-restore'].includes(cp.source) ? cp.source : 'manual',
             doc: String(cp.doc || '').slice(0, 120),
@@ -74,6 +74,15 @@ export class CheckpointStore {
             sheetCount: Number(cp.sheetCount) || names.length,
             sheetNames: names.slice(0, 30),
             totalCells: Number(cp.totalCells) || 0,
+            formulaCount: cp.kind === 'word' ? 0 : this._countFormulas(cp),
+            sizeBytes: Number(cp.sizeBytes) || 0,
+            paragraphs: Number(cp.paragraphs) || 0,
+            words: Number(cp.words) || 0,
+            ...(cp.kind === 'word' ? {
+                tablesCount: Number(cp.tablesCount) || (Array.isArray(cp.tables) ? cp.tables.length : 0),
+                tocsCount: Number(cp.tocCount ?? cp.tocsCount) || (Array.isArray(cp.tocs) ? cp.tocs.length : 0),
+                bookmarksCount: Number(cp.bookmarksCount) || (Array.isArray(cp.bookmarks) ? cp.bookmarks.length : 0)
+            } : {}),
             partial: !!cp.partial,
             pinned: !!cp.pinned,
             prompt: String(cp.prompt || '').slice(0, 120),
@@ -145,18 +154,31 @@ export class CheckpointStore {
     /**
      * 列出存档元信息（按创建时间倒序）。
      * @param {string} [doc] 传文档名时仅返回该文档存档，同时提供 allTotal
+     * @param {string} [kind] 可选 'sheet' | 'word'，空串返回全部
      */
-    list(doc = '') {
+    list(doc = '', kind = '') {
         const idx = this._readIndex()
         const all = idx.checkpoints
             .slice()
             .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))
+        const k = kind === 'word' || kind === 'sheet' ? kind : ''
         const d = String(doc || '').trim()
-        const checkpoints = d ? all.filter((m) => !m.doc || m.doc === d) : all
+        const checkpoints = all.filter((m) => {
+            if (k && (m.kind === 'word' ? 'word' : 'sheet') !== k) return false
+            if (d && m.doc && m.doc !== d) return false
+            return true
+        })
+        let sheetCount = 0
+        let wordCount = 0
+        for (const m of all) {
+            if (m.kind === 'word') wordCount++
+            else sheetCount++
+        }
         return {
             checkpoints,
             total: checkpoints.length,
-            allTotal: all.length
+            allTotal: all.length,
+            counts: { total: all.length, sheet: sheetCount, word: wordCount }
         }
     }
 
@@ -166,15 +188,21 @@ export class CheckpointStore {
         return readJson(this._file(id))
     }
 
-    /** 保存（新建或覆盖）一个检查点。 */
+    /** 保存（新建或覆盖）一个检查点（同时支持表格 sheets 快照与 Word items 快照）。 */
     save(input) {
         const cp = input && typeof input === 'object' ? { ...input } : null
-        if (!cp || !Array.isArray(cp.sheets) || !cp.sheets.length) {
-            throw new Error('缺少有效的检查点工作表快照（sheets）')
+        const isWord = cp && cp.kind === 'word'
+        const valid = isWord
+            ? Array.isArray(cp.items)
+            : (cp && Array.isArray(cp.sheets) && cp.sheets.length > 0)
+        if (!valid) {
+            throw new Error(isWord ? '缺少有效的文档存档快照（items）' : '缺少有效的检查点工作表快照（sheets）')
         }
         const id = ID_RE.test(String(cp.id || '')) ? String(cp.id) : newCheckpointId()
         cp.id = id
         if (!cp.createdAt) cp.createdAt = new Date().toISOString()
+        if (!isWord && cp.formulaCount === undefined) cp.formulaCount = this._countFormulas(cp)
+        cp.sizeBytes = Buffer.byteLength(JSON.stringify(cp), 'utf8')
 
         this._ensureDir()
         writeJsonAtomic(this._file(id), cp)
@@ -233,17 +261,19 @@ export class CheckpointStore {
         return { deleted: fileDeleted || idx.checkpoints.length !== before, id: key }
     }
 
-    /** 清理存档（默认仅清理未置顶条目，可按文档过滤）。 */
+    /** 清理存档（默认仅清理未置顶条目，可按文档与宿主类型过滤）。 */
     clear(opt = {}) {
         const idx = this._readIndex()
         const keepPinned = opt.keepPinned !== false
         const doc = String(opt.doc || '').trim()
+        const kind = opt.kind === 'word' || opt.kind === 'sheet' ? opt.kind : ''
         const kept = []
         let removed = 0
 
         for (const m of idx.checkpoints) {
+            const kindMatch = !kind || (m.kind === 'word' ? 'word' : 'sheet') === kind
             const docMatch = !doc || !m.doc || m.doc === doc
-            if (docMatch && (!keepPinned || !m.pinned)) {
+            if (kindMatch && docMatch && (!keepPinned || !m.pinned)) {
                 try {
                     const f = this._file(m.id)
                     if (existsSync(f)) unlinkSync(f)

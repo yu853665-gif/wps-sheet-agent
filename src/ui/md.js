@@ -11,12 +11,45 @@
  * 后面插入的标签才是唯一的真实标签，模型输出里的 HTML 不会被解析。
  */
 
-/** HTML 转义。 */
+/** HTML 转义（含双引号与单引号，杜绝属性值注入 XSS）。 */
 export function escapeHtml(s) {
     return String(s ?? '')
         .replace(/&/g, '&amp;')
         .replace(/</g, '&lt;')
         .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;')
+}
+
+/**
+ * 净化从历史会话恢复的 HTML（防御历史数据被篡改或旧版残留恶意标签/事件属性）。
+ */
+export function sanitizeSavedHtml(html) {
+    let s = String(html ?? '')
+    if (!s) return ''
+    // 移除危险可执行标签及其内容（含 svg/math 等可承载 onload 的命名空间标签）
+    s = s.replace(/<\s*(script|iframe|object|embed|style|base|meta|link|svg|math|form|template)\b[^>]*>[\s\S]*?<\s*\/\s*\1\s*>/gi, '')
+    s = s.replace(/<\s*(script|iframe|object|embed|style|base|meta|link|svg|math|form|template)\b[^>]*\/?>/gi, '')
+    // 移除所有内联 on* 事件属性（收敛循环 + 兼容空白/斜杠/引号紧贴，如 <img src="x"onerror="alert(1)">）
+    let prev
+    do {
+        prev = s
+        s = s.replace(/([\s/"'])on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '$1')
+    } while (s !== prev)
+    // 阻断 href/src/xlink:href/formaction 中的危险协议（含无引号形式与 HTML 实体编码绕过）
+    const isDangerousUri = (rawVal) => {
+        const dec = String(rawVal || '')
+            .replace(/&#x([0-9a-f]+);?/gi, (_, h) => String.fromCharCode(parseInt(h, 16) || 0))
+            .replace(/&#(\d+);?/g, (_, d) => String.fromCharCode(parseInt(d, 10) || 0))
+            .replace(/[\u0000-\u0020]+/g, '')
+            .toLowerCase()
+        return /^(?:javascript|vbscript|data:text\/html|data:image\/svg)/i.test(dec)
+    }
+    s = s.replace(/\b(href|src|formaction)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi, (m, attr, d, sq, uq) => {
+        const val = d ?? sq ?? uq ?? ''
+        return isDangerousUri(val) ? `${attr}="#"` : m
+    })
+    return s
 }
 
 /** 把 esc() 的结果还原回纯文本（用于升级旧会话里存的转义正文）。 */
@@ -80,8 +113,12 @@ function inline(s) {
     out = out.replace(/(^|[^\w*])\*([^*\n]+)\*(?!\w)/g, '$1<em>$2</em>')
     out = out.replace(/~~([^~\n]+)~~/g, '<del>$1</del>')
     out = out.replace(
-        /\[([^\]\n]{1,80})\]\((https?:\/\/[^\s)]+)\)/g,
-        '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>'
+        /\[([^\]\n]{1,80})\]\((https?:\/\/[^\s)<>"']+?)\)/g,
+        (m, label, url) => {
+            // 拒绝含转义引号的恶意 URL，杜绝 href 属性逃逸
+            if (/&quot;|&#39;/i.test(url)) return m
+            return `<a href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`
+        }
     )
     // 还原行内代码（内容已在转义之后取得，可直接用）
     out = out.replace(/\u0000(\d+)\u0000/g, (m, n) => `<code>${codes[Number(n)]}</code>`)

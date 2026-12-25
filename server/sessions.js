@@ -15,10 +15,10 @@
  */
 
 import {
-    existsSync, mkdirSync, readFileSync, writeFileSync, renameSync,
-    readdirSync, unlinkSync, statSync
+    existsSync, mkdirSync, readdirSync, unlinkSync, statSync
 } from 'node:fs'
 import { join } from 'node:path'
+import { writeJsonAtomic, readJson } from './utils.js'
 
 /** 索引结构版本，将来改结构时用来迁移。 */
 const INDEX_VERSION = 1
@@ -56,26 +56,6 @@ export function normalizeTitle(title, fallback = '新会话') {
     return text.length > 28 ? `${text.slice(0, 28)}…` : text
 }
 
-/** 原子写：先写 .tmp 再 rename。 */
-function writeJsonAtomic(file, data) {
-    const tmp = `${file}.tmp`
-    writeFileSync(tmp, JSON.stringify(data), 'utf8')
-    renameSync(tmp, file)
-}
-
-/** 安全读 JSON，坏文件返回 null 而不是抛（一个坏文件不该拖垮整个列表）。 */
-function readJson(file) {
-    try {
-        if (!existsSync(file)) return null
-        const raw = readFileSync(file, 'utf8')
-        if (!raw.trim()) return null
-        const v = JSON.parse(raw)
-        return v && typeof v === 'object' ? v : null
-    } catch {
-        return null
-    }
-}
-
 /**
  * 会话存储。
  */
@@ -109,6 +89,12 @@ export class SessionStore {
             this._index = {
                 version: raw.version || INDEX_VERSION,
                 activeId: typeof raw.activeId === 'string' ? raw.activeId : '',
+                activeIds: (raw.activeIds && typeof raw.activeIds === 'object')
+                    ? {
+                        sheet: typeof raw.activeIds.sheet === 'string' ? raw.activeIds.sheet : '',
+                        word: typeof raw.activeIds.word === 'string' ? raw.activeIds.word : ''
+                    }
+                    : undefined,
                 sessions: raw.sessions.filter((m) => m && ID_RE.test(String(m.id || '')))
             }
             return this._index
@@ -137,8 +123,10 @@ export class SessionStore {
     _metaOf(session) {
         const messages = Array.isArray(session.messages) ? session.messages : []
         const lastUser = [...messages].reverse().find((m) => m && m.role === 'user')
+        const host = session.host === 'word' || session.run?.host === 'word' ? 'word' : 'sheet'
         return {
             id: String(session.id),
+            host,
             title: normalizeTitle(session.title),
             createdAt: session.createdAt || new Date().toISOString(),
             updatedAt: session.updatedAt || session.createdAt || new Date().toISOString(),
@@ -165,17 +153,42 @@ export class SessionStore {
         return join(this.root, `${id}.json`)
     }
 
+    /** 规范化宿主标识（sheet / word，空值表示不筛选）。 */
+    _normHost(host) {
+        const h = String(host || '').toLowerCase().trim()
+        return h === 'word' || h === 'sheet' ? h : ''
+    }
+
+    /** 确保 index 含按宿主隔离的 activeIds。 */
+    _ensureActiveIds(idx) {
+        if (!idx.activeIds || typeof idx.activeIds !== 'object') {
+            idx.activeIds = { sheet: '', word: '' }
+            if (idx.activeId) {
+                const cur = idx.sessions.find((m) => m.id === idx.activeId)
+                const h = cur && cur.host === 'word' ? 'word' : 'sheet'
+                idx.activeIds[h] = idx.activeId
+            }
+        }
+        return idx.activeIds
+    }
+
     /**
-     * 列表。按归档状态分组返回，各自按更新时间倒序。
-     * @returns {{activeId: string, sessions: Array, archived: Array}}
+     * 列表。按归档状态分组返回，各自按更新时间倒序；支持按 host（sheet|word）隔离过滤。
+     * @param {string} [host]
+     * @returns {{activeId: string, activeIds: {sheet:string,word:string}, sessions: Array, archived: Array, total: number}}
      */
-    list() {
+    list(host = '') {
         const idx = this._readIndex()
-        const all = [...idx.sessions]
+        const activeIds = this._ensureActiveIds(idx)
+        const want = this._normHost(host)
+        const all = want
+            ? idx.sessions.filter((m) => (m.host === 'word' ? 'word' : 'sheet') === want)
+            : [...idx.sessions]
         const byTime = (a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt))
         const sessions = all.filter((m) => !m.archived).sort(byTime)
         const archived = all.filter((m) => m.archived).sort(byTime)
-        return { activeId: idx.activeId, sessions, archived, total: all.length }
+        const activeId = want ? (activeIds[want] || '') : (idx.activeId || '')
+        return { activeId, activeIds: { ...activeIds }, sessions, archived, total: all.length }
     }
 
     /**
@@ -205,6 +218,18 @@ export class SessionStore {
         const old = this.get(id)
         const now = new Date().toISOString()
 
+        const sanitizeRewindMeta = (r) => {
+            const out = {
+                prompt: String(r.prompt || '').slice(0, 2000),
+                checkpointId: String(r.checkpointId || '').slice(0, 64),
+                doc: String(r.doc || '').slice(0, 120)
+            }
+            if (r.agentState && typeof r.agentState === 'object') {
+                out.agentState = r.agentState
+            }
+            return out
+        }
+
         const messages = (Array.isArray(s.messages) ? s.messages : [])
             .filter((m) => m && typeof m === 'object' && typeof m.html === 'string')
             .slice(-MAX_MESSAGES)
@@ -212,11 +237,28 @@ export class SessionStore {
                 role: ['user', 'assistant', 'error', 'process', 'think'].includes(m.role) ? m.role : 'assistant',
                 html: m.html.length > MAX_MESSAGE_CHARS ? m.html.slice(0, MAX_MESSAGE_CHARS) : m.html,
                 at: m.at || now,
-                ...(m.metrics && typeof m.metrics === 'object' ? { metrics: m.metrics } : {})
+                ...(m.metrics && typeof m.metrics === 'object' ? { metrics: m.metrics } : {}),
+                ...(m.factSummary && typeof m.factSummary === 'object' ? { factSummary: m.factSummary } : {}),
+                ...(m.rewind && typeof m.rewind === 'object' ? { rewind: sanitizeRewindMeta(m.rewind) } : {})
             }))
 
+        const rawRun = (s.run && typeof s.run === 'object') ? s.run : (s.run === null ? null : old?.run || null)
+        const run = rawRun ? {
+            at: String(rawRun.at || now).slice(0, 40),
+            done: !!rawRun.done,
+            ...(rawRun.prompt ? { prompt: String(rawRun.prompt).slice(0, 240) } : {}),
+            ...(rawRun.host ? { host: rawRun.host === 'word' ? 'word' : 'sheet' } : {}),
+            ...(rawRun.status ? { status: String(rawRun.status).slice(0, 40) } : {}),
+            ...(rawRun.stopReason ? { stopReason: String(rawRun.stopReason).slice(0, 200) } : {}),
+            ...(Array.isArray(rawRun.plan) ? { plan: rawRun.plan.slice(0, 8) } : {}),
+            ...(rawRun.finishedAt ? { finishedAt: String(rawRun.finishedAt).slice(0, 40) } : {}),
+            steps: Array.isArray(rawRun.steps) ? rawRun.steps.slice(-80) : []
+        } : null
+
+        const host = this._normHost(s.host) || this._normHost(old?.host) || (run?.host === 'word' ? 'word' : 'sheet')
         const session = {
             id,
+            host,
             title: normalizeTitle(s.title || old?.title),
             // 用户手动改过标题就不再自动覆盖
             titleAuto: s.titleAuto === undefined ? (old?.titleAuto !== false) : !!s.titleAuto,
@@ -227,16 +269,19 @@ export class SessionStore {
             preview: String(s.preview || '').slice(0, 120),
             messages,
             agent: (s.agent && typeof s.agent === 'object') ? s.agent : (old?.agent || {}),
-            usage: (s.usage && typeof s.usage === 'object') ? s.usage : null
+            usage: (s.usage && typeof s.usage === 'object') ? s.usage : null,
+            ...(run ? { run } : {})
         }
 
         writeJsonAtomic(this._file(id), session)
 
         const idx = this._readIndex()
+        const activeIds = this._ensureActiveIds(idx)
         const meta = this._metaOf(session)
         const at = idx.sessions.findIndex((m) => m.id === id)
         if (at >= 0) idx.sessions[at] = meta
         else idx.sessions.push(meta)
+        activeIds[host] = id
         idx.activeId = id
         this._sweep(idx)
         this._writeIndex()
@@ -256,8 +301,13 @@ export class SessionStore {
         writeJsonAtomic(this._file(id), s)
         this._syncMeta(s)
         const idx = this._readIndex()
+        const activeIds = this._ensureActiveIds(idx)
         // 归档的当前会话要清掉 activeId，否则下次打开会落到一个归档会话上
-        if (idx.activeId === id && archived) idx.activeId = ''
+        if (archived) {
+            if (idx.activeId === id) idx.activeId = ''
+            if (activeIds.sheet === id) activeIds.sheet = ''
+            if (activeIds.word === id) activeIds.word = ''
+        }
         this._writeIndex()
         return this._metaOf(s)
     }
@@ -284,24 +334,35 @@ export class SessionStore {
         } catch (e) {
             throw new Error(`删除会话文件失败：${e.message}`)
         }
+        const activeIds = this._ensureActiveIds(idx)
         idx.sessions = idx.sessions.filter((m) => m.id !== id)
         if (idx.activeId === id) idx.activeId = ''
+        if (activeIds.sheet === id) activeIds.sheet = ''
+        if (activeIds.word === id) activeIds.word = ''
         this._writeIndex()
         return { removed: id, left: idx.sessions.length }
     }
 
-    /** 记住「上次打开的是哪个会话」。 */
-    setActive(id) {
+    /** 记住「上次打开的是哪个会话」（支持按 host 隔离）。 */
+    setActive(id, host = '') {
         const idx = this._readIndex()
-        idx.activeId = ID_RE.test(String(id || '')) ? String(id) : ''
+        const activeIds = this._ensureActiveIds(idx)
+        const nextId = ID_RE.test(String(id || '')) ? String(id) : ''
+        const h = this._normHost(host) || (nextId ? ((idx.sessions.find((m) => m.id === nextId)?.host === 'word') ? 'word' : 'sheet') : '')
+        if (h) activeIds[h] = nextId
+        idx.activeId = nextId
         this._writeIndex()
-        return { activeId: idx.activeId }
+        return { activeId: nextId, activeIds: { ...activeIds } }
     }
 
-    /** 一次性清掉全部已归档（用户在列表里点「清空归档」时才用）。 */
-    purgeArchived() {
+    /** 一次性清掉全部已归档（可选按 host 过滤，用户在列表里点「清空归档」时才用）。 */
+    purgeArchived(host = '') {
         const idx = this._readIndex()
-        const victims = idx.sessions.filter((m) => m.archived).map((m) => m.id)
+        const want = this._normHost(host)
+        const victims = idx.sessions
+            .filter((m) => m.archived && (!want || (m.host === 'word' ? 'word' : 'sheet') === want))
+            .map((m) => m.id)
+        const gone = new Set(victims)
         let removed = 0
         for (const id of victims) {
             try {
@@ -309,7 +370,7 @@ export class SessionStore {
                 removed++
             } catch { /* 单个删不掉就留着，下次再说 */ }
         }
-        idx.sessions = idx.sessions.filter((m) => !m.archived)
+        idx.sessions = idx.sessions.filter((m) => !gone.has(m.id))
         this._writeIndex()
         return { removed }
     }

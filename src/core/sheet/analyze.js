@@ -57,7 +57,7 @@ function specDefaultColumns(groupBy, aggs) {
 function loadSpecs(book) {
     let rows
     try {
-        const r = read(attachBook(`${SPEC_SHEET}!A1:L${SPEC_LIMIT}`, book), { maxRows: SPEC_LIMIT })
+        const r = read(attachBook(`${SPEC_SHEET}!A1:L${SPEC_LIMIT}`, book), { maxRows: SPEC_LIMIT, noBudget: true })
         rows = r.values || []
     } catch {
         return []
@@ -92,13 +92,19 @@ function loadSpecs(book) {
         const row = rows[i] || []
         const name = String(row[iName] ?? '').trim()
         if (!name) continue
+        const parsedCols = parse(row[iCols], null)
+        const parsedBlock = parse(row[iBlock], null)
+        const derivedColumns = (Array.isArray(parsedBlock) && Array.isArray(parsedBlock[0]) && Array.isArray(parsedCols))
+            ? parsedBlock[0].slice(parsedCols.length).map((x) => String(x ?? '').trim()).filter(Boolean)
+            : []
         out.push({
             name,
             version: Number(row[iVer]) || 1,
             groupBy: parse(row[iGroup], null),
             aggs: parse(row[iAggs], []),
-            columns: parse(row[iCols], null),
-            block: parse(row[iBlock], null),
+            columns: parsedCols,
+            block: parsedBlock,
+            ...(derivedColumns.length ? { derivedColumns } : {}),
             unit: String(row[iUnit] ?? '').trim() || undefined,
             note: String(row[iNote] ?? '').trim() || undefined,
             updatedAt: String(row[iAt] ?? '').trim() || undefined,

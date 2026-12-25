@@ -261,10 +261,10 @@ export function lintRange(target, opt = {}) {
                 literalCount.set(key, (literalCount.get(key) || 0) + 1)
             }
 
-            /* ② RANK/SUMIF/COUNTIF/VLOOKUP/MATCH 的区间没锁死 */
+            /* ② RANK/SUMIF/COUNTIF/VLOOKUP/MATCH 的区间没锁死（必须首尾行列都带 $，拦截半锁如 $A$1:A10） */
             if (/\b(RANK(?:\.EQ|\.AVG)?|SUMIFS?|COUNTIFS?|AVERAGEIFS?|VLOOKUP|HLOOKUP|MATCH|INDEX)\s*\(/i.test(f)) {
                 for (const ref of rangeRefsIn(f)) {
-                    const locked = /\$[A-Z]{1,3}\$?\d+/.test(ref.text) && /\$?[A-Z]{1,3}\$\d+/.test(ref.text)
+                    const locked = /^\$[A-Za-z]{1,3}\$\d+\s*:\s*\$[A-Za-z]{1,3}\$\d+$/.test(String(ref.text || '').trim())
                     if (!locked) {
                         add({
                             kind: 'relativeRange', severity: 'warn', cell, formula: f,
@@ -563,7 +563,7 @@ function numOf(v) {
 
 /** 读一块区域成矩阵，并带回行列坐标（子集统计要按绝对行对齐过滤列）。 */
 function valueBoxOf(target, book) {
-    const { ws, r, addr, sheetName: sn } = range(attachBook(target, book || ''))
+    const { ws, r, addr, sheetName: sn, book: resolvedBook } = range(attachBook(target, book || ''))
     const b = rangeBounds(r)
     const maxRows = Math.min(b.rows, 20000)
     let values = []
@@ -572,8 +572,10 @@ function valueBoxOf(target, book) {
         values,
         row1: b.row1,
         row2: b.row1 + Math.max(0, values.length) - 1,
+        rows: values.length,
         col1: b.col1,
         cols: b.cols,
+        book: resolvedBook || book || '',
         sheet: sn,
         addr
     }
@@ -629,14 +631,20 @@ function normalizeWhere(w) {
     }
     const eq = w.eq !== undefined ? w.eq : w.equals !== undefined ? w.equals : w.value
     if (eq === undefined) return null
-    return { col, eq: String(eq).trim(), text: `${col}=${String(eq).trim()}` }
+    return {
+        col,
+        eq: String(eq).trim(),
+        text: `${col}=${String(eq).trim()}`,
+        ...(w.header !== undefined ? { header: w.header } : {})
+    }
 }
 
 
 /** 按 where 生成「参与统计的行」掩码（行按绝对行号对齐）。 */
 function whereMask(where, dataBox, book) {
     let colSpec = where.col
-    if (/^[A-Za-z]{1,3}$/.test(colSpec)) {
+    const autoClippedCol = /^[A-Za-z]{1,3}$/.test(colSpec)
+    if (autoClippedCol) {
         colSpec = `${colSpec}${dataBox.row1}:${colSpec}${dataBox.row1 + Math.max(0, dataBox.values.length) - 1}`
     }
     if (!colSpec.includes('!') && !colSpec.startsWith('[')) colSpec = `${dataBox.sheet}!${colSpec}`
@@ -652,10 +660,11 @@ function whereMask(where, dataBox, book) {
      *
      * `where:{col:"E2:E24"}` 里没有表头时不用管；写成 `col:"E"`（整列、含第 3 行表头）
      * 时，表头那格的值会混进 distinct，也会让「命中 0 行」的报错里出现「分型」这类词。
-     * header:true 跳过过滤列首行；header:3 跳过第 3 行（绝对行号）。
+     * 注意：若 col 是裸列字母且已随 dataBox.row1（>1）裁切到数据首行，绝不能再误删数据首行！
+     * header:true 跳过过滤列首行（仅在包含表头行时）；header:3 跳过第 3 行（绝对行号）。
      */
     const headerSkipRow = where.header === true
-        ? fb.row1
+        ? (autoClippedCol && dataBox.row1 > 1 ? null : fb.row1)
         : (Number.isFinite(Number(where.header)) && Number(where.header) >= 1 ? Math.floor(Number(where.header)) : null)
     if (headerSkipRow !== null) map.delete(headerSkipRow)
     const mask = []
@@ -886,9 +895,12 @@ function findMatchingSubset(dataBox, book, cell, judge, cache = {}) {
 /**
  * 汇总 vs 分项 的对账。
  *
- * @param {object} opt
- * @param {string} opt.total 汇总区域（一行或一列；多行多列会要求拆开）
- * @param {string[]} opt.parts 分项区域，需与 total 同形状
+ * @param {object} [opt]
+ * @param {string} [opt.total] 汇总区域（一行或一列；多行多列会要求拆开）
+ * @param {string[]} [opt.parts] 分项区域，需与 total 同形状
+ * @param {string} [opt.partsAt] 各分表共用相对区域（配合 sheets 展开）
+ * @param {string[]} [opt.sheets] 分项表名列表（配合 partsAt 使用）
+ * @param {string} [opt.book] 目标工作簿名
  * @param {'sum'|'count'|'max'|'min'} [opt.op] 默认 sum
  * @param {number} [opt.tolerance] 绝对容差，默认 1e-6
  * @param {string} [opt.labels] 标签区域（默认取汇总区左边一列 / 上方一行）
@@ -899,7 +911,7 @@ export function reconcile(opt = {}) {
     if (!['sum', 'count', 'max', 'min'].includes(op)) {
         throw codedError('EARGS', `不认识的 op：${opt.op}`, { hint: '可用：sum（默认）、count、max、min。' })
     }
-    if (!opt.total) throw codedError('EARGS', '缺少 total：汇总数在哪个区域？例如 "汇总!B3:B10"')
+    if (!opt.total) throw codedError('EARGS', '缺少 total：汇总数在哪个区域？例如 "汇总!B3:B10"', { hint: '请传入一行或一列的汇总区域地址，如 total:"汇总!B3:B10"。' })
 
     const tBox = valueBoxOf(opt.total, opt.book)
     const tVals = tBox.values
@@ -1053,7 +1065,7 @@ export function reconcile(opt = {}) {
      * `reconcile({total:"汇总!B2:B3", parts:["汇总!B2:B3"]})` 必然「对得上」，
      * 但那不是对账，是照镜子 —— 必须说破，否则会被当成「已核对无误」。
      */
-    const keyOf = (box) => `${box.sheet}!${String(box.addr || '').toUpperCase()}`
+    const keyOf = (box) => `${String(box.book || '').toLowerCase()}|${box.sheet}!${String(box.addr || '').toUpperCase()}`
     const totalKey = keyOf(tBox)
     const selfParts = partBoxes.filter((p) => keyOf(p.box) === totalKey)
     if (selfParts.length === partBoxes.length) {
@@ -1070,16 +1082,17 @@ export function reconcile(opt = {}) {
     /* 标签：优先用显式 labels，否则取汇总区左侧一列 / 上方一行 */
     let labelVals = []
     try {
+        const tBook = tBox.book || opt.book || ''
         if (opt.labels) {
             const lb = valueBoxOf(opt.labels, opt.book)
             labelVals = horizontal ? (lb.values[0] || []) : lb.values.map((r) => (r || [])[0])
         } else if (horizontal) {
             if (tBox.row1 > 1) {
-                const lb = valueBoxOf(`${tBox.sheet}!${cellRef(tBox.row1 - 1, tBox.col1)}:${cellRef(tBox.row1 - 1, tBox.col1 + cols - 1)}`)
+                const lb = valueBoxOf(`${tBox.sheet}!${cellRef(tBox.row1 - 1, tBox.col1)}:${cellRef(tBox.row1 - 1, tBox.col1 + cols - 1)}`, tBook)
                 labelVals = lb.values[0] || []
             }
         } else if (tBox.col1 > 1) {
-            const lb = valueBoxOf(`${tBox.sheet}!${cellRef(tBox.row1, tBox.col1 - 1)}:${cellRef(tBox.row1 + rows - 1, tBox.col1 - 1)}`)
+            const lb = valueBoxOf(`${tBox.sheet}!${cellRef(tBox.row1, tBox.col1 - 1)}:${cellRef(tBox.row1 + rows - 1, tBox.col1 - 1)}`, tBook)
             labelVals = lb.values.map((r) => (r || [])[0])
         }
     } catch { labelVals = [] }
@@ -1326,14 +1339,37 @@ function countBy(list, key) {
 
 
 export function verifyTextClaims(target, opt = {}) {
-    const { r, addr, sheetName: sn, book } = range(attachBook(target, opt.book))
-    const b = rangeBounds(r)
-    const textOut = read(attachBook(target, opt.book), { maxRows: 500, noBudget: true })
+    const hasInlineText = opt.text !== undefined && opt.text !== null &&
+        (Array.isArray(opt.text) ? opt.text.some((x) => String(x || '').trim()) : String(opt.text).trim().length > 0)
+    const useInline = hasInlineText && (!target || !String(target).trim())
+    let b = null
+    let addr = ''
+    let sn = ''
+    let book = opt.book || ''
+    let textOut = null
+    if (useInline) {
+        const lines = (Array.isArray(opt.text) ? opt.text : String(opt.text).split(/\r?\n/))
+            .map((x) => String(x ?? '').trim())
+            .filter(Boolean)
+        textOut = { values: lines.map((line) => [line]) }
+        addr = '(inline text)'
+        try {
+            const wb = book ? bookByName(book) : workbook()
+            sn = sheetName(wb.ActiveSheet)
+        } catch { sn = '' }
+    } else {
+        const resolved = range(attachBook(target, opt.book))
+        b = rangeBounds(resolved.r)
+        addr = resolved.addr
+        sn = resolved.sheetName
+        book = resolved.book
+        textOut = read(attachBook(target, opt.book), { maxRows: 500, noBudget: true })
+    }
     const checks = Array.isArray(opt.checks) ? opt.checks : []
     if (!checks.length) {
         throw codedError('EARGS', 'verify_text_claims 需要 checks', {
             hint: '例如 checks:[{label:"升学率", range:"G4:G24", where:{col:"E4:E24", eq:"升学型"}}]；' +
-                'where 可选，不传时工具会在判错后自动找能对上的子集。'
+                '也支持传 text:"..." 直接核对表外文字；where 可选。'
         })
     }
     const tol = Number.isFinite(opt.tolerance) && opt.tolerance > 0 ? opt.tolerance : 0.001
@@ -1349,8 +1385,8 @@ export function verifyTextClaims(target, opt = {}) {
         const stat = String(chk.stat || 'range').toLowerCase()
         const statRange = String(chk.range || '').trim()
         if (!statRange) { results.push({ label, error: '缺少 range' }); continue }
-        /* 数据区没写表名就按文字区所在的表算 —— 否则会去活动表里读同名区域 */
-        const scoped = (statRange.includes('!') || statRange.startsWith('['))
+        /* 数据区没写表名就按文字区所在的表（内联文本则按活动表）算 */
+        const scoped = (statRange.includes('!') || statRange.startsWith('[') || !sn)
             ? statRange
             : `${sn}!${statRange}`
         const where = normalizeWhere(chk.where || chk.subset)
@@ -1425,7 +1461,7 @@ export function verifyTextClaims(target, opt = {}) {
                 const segment = norm.split(/[；;。，,\n]/)[0]
                 const claim = parseClaim(segment)
                 cells.push({
-                    cell: cellRef(b.row1 + i, b.col1 + j),
+                    cell: useInline ? `text#${i + 1}` : cellRef(b.row1 + i, b.col1 + j),
                     text: txt.slice(0, 120),
                     nums: claim.nums,
                     isRange: claim.isRange
@@ -1496,13 +1532,31 @@ export function verifyTextClaims(target, opt = {}) {
         })
     }
 
+    const verifiedCount = results.filter((x) => x.status === 'ok').length
+    const isUnverified = mismatches.length === 0 && errors.length === 0 && verifiedCount === 0
+    const isPartial = mismatches.length === 0 && errors.length === 0 && verifiedCount > 0 && (skipped.length > 0 || needsReview.length > 0)
+    const verifyStatus = errors.length
+        ? 'error'
+        : (mismatches.length ? 'mismatch' : (isUnverified ? 'unverified' : (isPartial ? 'partial' : 'verified')))
+    const verifyWarning = isUnverified
+        ? `本轮 0 处完成数字比对（跳过 ${skipped.length} 处、待复核 ${needsReview.length} 处），严禁汇报「已核验」或「与数据一致」！`
+        : (isPartial
+            ? `仅部分完成比对（一致 ${verifiedCount} 处，另有跳过 ${skipped.length} 处 / 待复核 ${needsReview.length} 处），汇报时必须如实说明未比对项。`
+            : '')
+
     return {
         ...(book ? { book } : {}), sheet: sn, address: addr,
         checks: checks.length,
         tolerance: tol,
         resolvedRanges,
         matchedCells: results.length,
-        ok: mismatches.length === 0 && errors.length === 0,
+        verifiedCount,
+        status: verifyStatus,
+        // 0 处实际比对成功绝不能返回 ok:true，防止汇总阶段把「没比对」包装成「与数据一致」
+        ok: mismatches.length === 0 && errors.length === 0 && verifiedCount > 0,
+        ...(isUnverified ? { unverified: true } : {}),
+        ...(isPartial ? { partial: true } : {}),
+        ...(verifyWarning ? { warning: verifyWarning } : {}),
         ...(byLabel.length ? { byLabel } : {}),
         mismatchCount: mismatches.length,
         ...(skipped.length ? { skippedCount: skipped.length } : {}),
@@ -1530,9 +1584,11 @@ export function verifyTextClaims(target, opt = {}) {
             }
             if (subsetHits.length) return `${subsetHits.length} 处结论按整列不符、按子集一致（matchedSubsets）；口径已写明，结论不用改。`
             if (skipped.length) {
-                return `${results.filter((x) => x.status === 'ok').length} 处一致，${skipped.length} 处没比对` +
+                return `${verifiedCount} 处一致，${skipped.length} 处没比对` +
                     `（${[...new Set(skipped.map((x) => (x.status === 'notRange' ? '并列值不是区间' : '这段没有数字')))].join('、')}），` +
-                    '看 skipped 逐条确认 —— 没比对不等于没问题。'
+                    (verifiedCount === 0
+                        ? '看 skipped 逐条确认 —— 本次实际未完成比对，严禁汇报为「已核验」或「与数据一致」。'
+                        : '看 skipped 逐条确认 —— 没比对不等于没问题。')
             }
             return `全部 ${results.filter((x) => !x.error).length} 处文字数字与数据区一致（容差 ${tol}）。`
         })()
@@ -1594,7 +1650,7 @@ export function auditRange(target, opt = {}) {
     }
     /* 表头名 -> 块内列下标。认三种写法：表头名、列字母、从 1 开始的序号 */
     const colIndex = (spec) => {
-        if (typeof spec === 'number' && spec >= 1) return spec - 1
+        if (typeof spec === 'number' && Number.isFinite(spec) && spec >= 1 && spec <= b.cols) return Math.floor(spec) - 1
         const s = String(spec == null ? '' : spec).trim()
         if (!s) return -1
         const hits = []
@@ -1634,6 +1690,8 @@ export function auditRange(target, opt = {}) {
         const spaceSamples = []
         let filled = 0
         let blanks = 0
+        let textNumCount = 0
+        let spaceCount = 0
         for (let i = from; i < vals.length; i++) {
             const v = vals[i] ? vals[i][j] : null
             if (isBlankValue(v)) { blanks++; continue }
@@ -1641,10 +1699,12 @@ export function auditRange(target, opt = {}) {
             const rowNo = b.row1 + i
             if (typeof v === 'string') {
                 if (NUMERIC_TEXT_RE.test(v.trim())) {
+                    textNumCount++
                     if (textNumRows.length < 5) textNumRows.push(rowNo)
                     if (textNumSamples.length < 3) textNumSamples.push(v.trim())
                 }
                 if (v !== v.trim()) {
+                    spaceCount++
                     if (spaceRows.length < 5) spaceRows.push(rowNo)
                     if (spaceSamples.length < 3) spaceSamples.push(JSON.stringify(v).slice(0, 28))
                 }
@@ -1660,21 +1720,21 @@ export function auditRange(target, opt = {}) {
         const idCol = ID_COL_RE.test(headOf(j))
         columns.push({
             col: numToCol(b.col1 + j), header: headOf(j) || null, filled, blanks, distinct: byValue.size,
-            ...(idCol && textNumRows.length
+            ...(idCol && textNumCount
                 ? { keepText: true, note: '编号类列：看着是数字，但转成数值会丢前导零/精度，保持文本才对' }
                 : {})
         })
 
-        if (textNumRows.length && !idCol) {
+        if (textNumCount && !idCol) {
             issues.push({
-                kind: 'textNumber', col: label(j), cells: textNumRows.length,
+                kind: 'textNumber', col: label(j), cells: textNumCount,
                 rows: textNumRows, samples: textNumSamples,
                 note: '看着是数字、实际存成文本；按数值比较会出错（"9" > "10" 为真）'
             })
         }
-        if (spaceRows.length) {
+        if (spaceCount) {
             issues.push({
-                kind: 'whitespace', col: label(j), cells: spaceRows.length,
+                kind: 'whitespace', col: label(j), cells: spaceCount,
                 rows: spaceRows, samples: spaceSamples,
                 note: '首尾有多余空格；按值匹配、去重、筛选都会漏'
             })
@@ -1736,6 +1796,7 @@ export function auditRange(target, opt = {}) {
          * 用户实测「4985 对 4986」，靠人工找了一整轮才定位到储运!E11。
          */
         const blankKeyRows = []
+        let blankKeyCount = 0
         for (let i = from; i < vals.length; i++) {
             const row = vals[i] || []
             const parts = []
@@ -1754,6 +1815,7 @@ export function auditRange(target, opt = {}) {
                 }
             }
             if (keyBlank && hasData) {
+                blankKeyCount++
                 if (blankKeyRows.length < 5) blankKeyRows.push(b.row1 + i)
             }
             const k = parts.join('\u0001')
@@ -1762,12 +1824,13 @@ export function auditRange(target, opt = {}) {
             arr.push(b.row1 + i)
             groups.set(k, arr)
         }
-        if (blankKeyRows.length) {
+        if (blankKeyCount) {
             issues.push({
                 kind: 'blankKey',
                 cols: (checkIdx || []).map((j) => label(j)),
+                count: blankKeyCount,
                 rows: blankKeyRows,
-                note: `这些行有数据，但 ${(checkIdx || []).map((j) => label(j)).join('、')} 是空的。` +
+                note: `共 ${blankKeyCount} 行有数据，但 ${(checkIdx || []).map((j) => label(j)).join('、')} 是空的。` +
                     '汇总/去重会把它们算成另一类，导致总人数对不上；按 rows 里的行号补上再汇总。'
             })
         }
@@ -1848,7 +1911,7 @@ export function auditRange(target, opt = {}) {
             textNumber: { found: issues.filter((i) => i.kind === 'textNumber').reduce((s, i) => s + i.cells, 0) },
             whitespace: { found: issues.filter((i) => i.kind === 'whitespace').reduce((s, i) => s + i.cells, 0) },
             blankKey: {
-                found: issues.filter((i) => i.kind === 'blankKey').reduce((s, i) => s + i.rows.length, 0),
+                found: issues.filter((i) => i.kind === 'blankKey').reduce((s, i) => s + (i.count ?? i.rows.length), 0),
                 ...(issues.filter((i) => i.kind === 'blankKey').length
                     ? { rows: issues.filter((i) => i.kind === 'blankKey').flatMap((i) => i.rows).slice(0, 8) }
                     : {})
@@ -1923,11 +1986,86 @@ function auditMany(addresses, opt = {}) {
                 `。可用表名：${sheetListText(sheetNames(workbook()), 16)}`
         })
     }
+    // 跨表主键判重：当多表体检显式传入实体主键或复合键（排除单纯局部行号「序号/编号/No/#」）时，核查跨表重复
+    const keyArgMulti = asArrayArg(opt.key)
+    const keySpecsMulti = keyArgMulti === undefined || keyArgMulti === null || keyArgMulti === ''
+        ? null
+        : (Array.isArray(keyArgMulti) ? keyArgMulti : [keyArgMulti])
+    const isLocalRowNumberKey = keySpecsMulti && keySpecsMulti.length === 1 &&
+        /^(?:序号|编号|no\.?|#|行号|index|seq)$/i.test(String(keySpecsMulti[0] ?? '').trim())
+    let crossSheetDupCount = 0
+    const crossSheetDupSamples = []
+    if (keySpecsMulti && keySpecsMulti.length && !isLocalRowNumberKey && results.length >= 2) {
+        const seenGlobal = new Map() // keyStr -> { sheet, row }
+        for (const addr of list) {
+            try {
+                const parsedOne = range(attachBook(addr, bookArg))
+                const { ws, r, sheetName: sn, book: sBook } = parsedOne
+                let b = rangeBounds(r)
+                const nb = shrinkToUsed(ws, b)
+                if (nb) b = nb
+                const sheetKey = `${sBook || ''}|${sn}`
+                const rowsMax = Math.min(b.rows, 20000)
+                const vals = readMatrix(ws, ws.Range(boxAddr({ ...b, row2: b.row1 + rowsMax - 1, rows: rowsMax })), { ...b, row2: b.row1 + rowsMax - 1, rows: rowsMax }, 'value', rowsMax)
+                if (!vals.length) continue
+                const hSpec = headerSpec(opt.header, vals, b)
+                const hIdx = hSpec.on ? Math.max(0, hSpec.rel - 1) : -1
+                const hRow = hIdx >= 0 ? (vals[hIdx] || []) : []
+                const resolveK = (spec) => {
+                    if (typeof spec === 'number' && Number.isFinite(spec) && spec >= 1 && spec <= b.cols) return Math.floor(spec) - 1
+                    const raw = String(spec ?? '').trim()
+                    if (!raw) return -1
+                    const want = normHeader(raw)
+                    const hi = hRow.findIndex((h) => normHeader(h) === want)
+                    if (hi >= 0) return hi
+                    if (/^[A-Za-z]{1,3}$/.test(raw)) {
+                        const c = colToNum(raw.toUpperCase())
+                        if (c >= b.col1 && c <= b.col2) return c - b.col1
+                    }
+                    return -1
+                }
+                const kIdxs = keySpecsMulti.map(resolveK)
+                if (kIdxs.some((i) => i < 0)) continue
+                const startI = hIdx >= 0 ? hIdx + 1 : 0
+                for (let i = startI; i < vals.length; i++) {
+                    const row = vals[i] || []
+                    if (row.every((v) => isBlankValue(v))) continue
+                    const parts = kIdxs.map((idx) => String(row[idx] ?? '').trim())
+                    if (parts.every((p) => !p)) continue
+                    const k = parts.join('\u0001')
+                    const first = seenGlobal.get(k)
+                    if (!first) {
+                        seenGlobal.set(k, { sheet: sn, sheetKey, row: b.row1 + i })
+                    } else if (first.sheetKey !== sheetKey) {
+                        crossSheetDupCount++
+                        if (crossSheetDupSamples.length < 10) {
+                            crossSheetDupSamples.push({
+                                key: parts.join(' / '),
+                                first: `${first.sheet}!第${first.row}行`,
+                                duplicate: `${sn}!第${b.row1 + i}行`
+                            })
+                        }
+                    }
+                }
+            } catch { /* 单表读取异常不阻断汇总 */ }
+        }
+        if (crossSheetDupCount > 0) {
+            issues.push({
+                sheet: '跨表',
+                kind: 'crossSheetDuplicate',
+                keys: keySpecsMulti.map(String),
+                count: crossSheetDupCount,
+                samples: crossSheetDupSamples,
+                detail: `跨表重复主键（按 ${keySpecsMulti.join('+')}）：共 ${crossSheetDupCount} 条记录同时出现在多张源表中（如 ${crossSheetDupSamples[0].key}：${crossSheetDupSamples[0].first} 与 ${crossSheetDupSamples[0].duplicate}）`
+            })
+        }
+    }
+
     const sum = (kind) => issues.filter((i) => i.kind === kind)
     const dupRows = sum('duplicateRows').reduce((s, i) => s + (Number(i.extraRows) || 0), 0)
     const textNumber = sum('textNumber').reduce((s, i) => s + (Number(i.cells) || 0), 0)
     const whitespace = sum('whitespace').reduce((s, i) => s + (Number(i.cells) || 0), 0)
-    const blankKey = sum('blankKey').reduce((s, i) => s + (i.rows ? i.rows.length : 0), 0)
+    const blankKey = sum('blankKey').reduce((s, i) => s + (Number(i.count) || (i.rows ? i.rows.length : 0)), 0)
     const dirty = results.filter((r) => r.issues.length > 0).map((r) => r.sheet)
     return {
         sheets: results.length,
@@ -1954,6 +2092,14 @@ function auditMany(addresses, opt = {}) {
                     ? `（其中有数据 ${results.reduce((s, r) => s + (Number(r.dataRows) || 0), 0)} 行）`
                     : ''),
             duplicateRows: { found: dupRows },
+            ...(keySpecsMulti && results.length >= 2 ? {
+                crossSheetDuplicates: {
+                    found: crossSheetDupCount,
+                    checkedAcrossSheets: true,
+                    keys: keySpecsMulti.map(String),
+                    ...(crossSheetDupSamples.length ? { samples: crossSheetDupSamples } : {})
+                }
+            } : {}),
             textNumber: { found: textNumber },
             whitespace: { found: whitespace },
             blankKey: { found: blankKey },
@@ -1961,7 +2107,7 @@ function auditMany(addresses, opt = {}) {
         },
         ...(issues.length > 60 ? { issuesTruncated: true, shown: 60, note: `共 ${issues.length} 条问题，只列前 60 条；按 bySheet 里的表名单独查那一张。` } : {}),
         ...(failed.length ? { failed, failedNote: '这些区域没扫到，按 error 修正后单独重试即可。' } : {}),
-        ...(dirty.length ? { dirtySheets: dirty } : { cleanNote: '所有表都未发现重复行、文本型数字、首尾空格或同值异型' }),
+        ...(dirty.length || crossSheetDupCount > 0 ? { dirtySheets: dirty } : { cleanNote: '所有表都未发现重复行、跨表重复主键、文本型数字、首尾空格或同值异型' }),
         verdictNote: '以上是多表一次扫描的结论，不必再逐表 audit 或读表核对；某一项显示 0 就是真的没有。'
     }
 }

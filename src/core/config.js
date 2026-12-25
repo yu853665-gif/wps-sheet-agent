@@ -16,13 +16,15 @@ export const DEFAULTS = {
         apiKey: '',
         model: 'deepseek-chat',
         temperature: 0.2,
-        maxTokens: 4096,
+        maxTokens: 16384,
         // 是否经由本地服务代理调用模型。留空表示自动（同源且服务可用时用代理）
         proxy: '',
         // 是否展示「思考过程」。关掉可省一轮规划调用
         thinking: true,
         // 模型本身不带推理时，是否先做一次规划再执行
-        planFirst: true
+        planFirst: true,
+        // 推理模型思考强度：auto（不显式传参，默认）/ off / low / medium / high
+        reasoningEffort: 'auto'
     },
     api: {
         // 桥接地址留空表示自动使用当前页面来源（同源部署）
@@ -41,7 +43,9 @@ export const DEFAULTS = {
     // 高危操作前二次确认（删表 / 清空 / 排序 / 去重 / 删行列 / 固化 / 覆盖备份）
     confirmDestructive: false,
     // 最近使用过的模型列表（快捷切换面板展示，最多 6 个）
-    recentModels: []
+    recentModels: [],
+    // 用户自定义斜杠指令与提示词模板（最多 30 条）
+    customTemplates: []
 }
 
 /**
@@ -101,6 +105,27 @@ function deepClone(obj) {
     return JSON.parse(JSON.stringify(obj))
 }
 
+const VALID_EFFORTS = new Set(['auto', 'off', 'low', 'medium', 'high'])
+
+function normalizeTemplates(raw) {
+    if (!Array.isArray(raw)) return []
+    const out = []
+    const seen = new Set()
+    for (const item of raw) {
+        if (!item || typeof item !== 'object') continue
+        const cmd = String(item.cmd || '').trim().replace(/^\/+/, '').slice(0, 24)
+        const prompt = String(item.prompt || '').trim().slice(0, 2000)
+        if (!cmd || !prompt || seen.has(cmd.toLowerCase())) continue
+        seen.add(cmd.toLowerCase())
+        const host = item.host === 'sheet' || item.host === 'word' ? item.host : 'all'
+        const title = String(item.title || cmd).trim().slice(0, 40)
+        const id = String(item.id || `tpl_${Date.now().toString(36)}_${out.length}`).trim().slice(0, 48)
+        out.push({ id, cmd, title, host, prompt })
+        if (out.length >= 30) break
+    }
+    return out
+}
+
 /** 归一化配置对象，补齐缺省字段。 */
 function normalize(parsed) {
     const p = parsed && typeof parsed === 'object' ? parsed : {}
@@ -108,8 +133,11 @@ function normalize(parsed) {
     const mode = p.mode === 'chat' ? 'chat' : 'agent'
     const recentRaw = Array.isArray(p.recentModels) ? p.recentModels : []
     const recentModels = [...new Set(recentRaw.map((s) => String(s || '').trim()).filter(Boolean))].slice(0, 6)
+    const llmMerged = { ...DEFAULTS.llm, ...(p.llm || {}) }
+    const eff = String(llmMerged.reasoningEffort || 'auto').toLowerCase().trim()
+    llmMerged.reasoningEffort = VALID_EFFORTS.has(eff) ? eff : 'auto'
     return {
-        llm: { ...DEFAULTS.llm, ...(p.llm || {}) },
+        llm: llmMerged,
         api: { ...DEFAULTS.api, ...(p.api || {}) },
         contextLimit: Number(p.contextLimit) > 0 ? Number(p.contextLimit) : DEFAULTS.contextLimit,
         maxRounds: Math.min(100, Math.max(1, Math.floor(Number(p.maxRounds) || DEFAULTS.maxRounds))),
@@ -118,7 +146,8 @@ function normalize(parsed) {
         theme,
         mode,
         confirmDestructive: !!p.confirmDestructive,
-        recentModels
+        recentModels,
+        customTemplates: normalizeTemplates(p.customTemplates)
     }
 }
 
@@ -183,7 +212,8 @@ export async function loadConfigFromService() {
             theme: remote.theme ?? local.theme,
             mode: remote.mode ?? local.mode,
             confirmDestructive: remote.confirmDestructive !== undefined ? !!remote.confirmDestructive : local.confirmDestructive,
-            recentModels: Array.isArray(remote.recentModels) && remote.recentModels.length ? remote.recentModels : local.recentModels
+            recentModels: Array.isArray(remote.recentModels) && remote.recentModels.length ? remote.recentModels : local.recentModels,
+            customTemplates: Array.isArray(remote.customTemplates) && remote.customTemplates.length ? remote.customTemplates : local.customTemplates
         })
         writeLocal(merged)
         // 服务端缺 Key 而本地有：补写回服务端
@@ -248,7 +278,8 @@ export function updateConfig(patch) {
         theme: patch.theme ?? cur.theme,
         mode: patch.mode ?? cur.mode,
         confirmDestructive: patch.confirmDestructive !== undefined ? !!patch.confirmDestructive : cur.confirmDestructive,
-        recentModels
+        recentModels,
+        customTemplates: patch.customTemplates !== undefined ? patch.customTemplates : cur.customTemplates
     })
     writeLocal(next)
     pushToService(next)

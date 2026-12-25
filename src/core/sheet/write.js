@@ -7,14 +7,31 @@
  */
 import { recordBlock, overlappingBlocks, forgetBlocks, renameSheetBlocks } from '../blocks.js'
 import {
-    BACKUP_PREFIX, MAX_COL, addrBox, ambiguousSheets, anchorRefsIn, app, assertWritable, bookByName, bookGuards, bookHead, bookKey, bookLabel, bookOfSheet, bookSheetNames, books, boxAddr, cellAt, cellRef, codedError, coerceMatrixInput, colToNum, contiguousBlock, destSheetOf, escapeRe, firstBadCell, isBlankValue, mergeAreasOf, numToCol, parseTarget, range, rangeBounds, rangeRefsIn, readMatrix, referencesCell, roundSignificant, sameBookName, sameBox, sheet, sheetIn, sheetListText, sheetName, sheetNames, sheetOrCreateIn, sheetRefName, shrinkToUsed, splitBackups, splitBookSheet, toRect, truncTail, usedBounds, workbook
+    BACKUP_PREFIX, MAX_COL, addrBox, ambiguousSheets, anchorRefsIn, app, assertWritable, attachBook, bookByName, bookGuards, bookHead, bookKey, bookLabel, bookOfSheet, bookSheetNames, books, boxAddr, cellAt, cellRef, codedError, coerceMatrixInput, colToNum, contiguousBlock, destSheetOf, escapeRe, firstBadCell, hasSheet, invalidateBookNamesCache, isBlankValue, mergeAreasOf, numToCol, parseTarget, range, rangeBounds, rangeRefsIn, readMatrix, referencesCell, roundSignificant, sameBookName, sameBox, sheet, sheetIn, sheetListText, sheetName, sheetNames, sheetOrCreateIn, sheetRefName, shrinkToUsed, splitBackups, splitBookSheet, toRect, truncTail, usedBounds, workbook
 } from './base.js'
 import {
-    activeSheetName, find, headerLikely, read
+    activeSheetName, find, headerLikely, invalidateCtxCache, read
 } from './read.js'
 import {
     externalRefAudit, formulaRefs, probeFormulaHealth, volatileIn, volatileTailOf
 } from './formula.js'
+import {
+    hasDynamicArrayFn, setCellFormulaSmart, getCellFormulaSmart, clipToUsed,
+    snapshotRange, maybeBackup, captureCells, restoreCells, backupSourceOf,
+    cleanupBackups, backupMetaOf, restoreBackup, boxHasContent
+} from './backup.js'
+import { autoQuoteSheetNamesInFormula, validateFormulaSyntax } from '../tool-normalize.js'
+import {
+    format, toBgr, merge, autoFit, freezePanes, applyBorder, applyConditional
+} from './format.js'
+
+export {
+    hasDynamicArrayFn, setCellFormulaSmart, getCellFormulaSmart, clipToUsed,
+    snapshotRange, maybeBackup, captureCells, restoreCells, backupSourceOf,
+    cleanupBackups, backupMetaOf, restoreBackup, boxHasContent,
+    format, toBgr, merge, autoFit, freezePanes, applyBorder, applyConditional
+}
+
 
 
 /**
@@ -22,7 +39,7 @@ import {
  * 静默覆盖是「我的数据怎么没了」最常见的来源，写值/填公式都必须先数一遍。
  * @param {number} [sampleLimit] 采样几个地址（0 = 只要总数）
  */
-export function countOccupied(ws, r, b, sampleLimit = 0) {
+function countOccupied(ws, r, b, sampleLimit = 0) {
     const out = { count: 0, samples: [] }
     try {
         const before = readMatrix(ws, r, b, 'value', b.rows)
@@ -50,7 +67,7 @@ export function countOccupied(ws, r, b, sampleLimit = 0) {
  * @param {number} [limit] 保留几条公式样例
  * @returns {{count:number, samples:Array<{cell:string,formula:string}>}}
  */
-export function formulasIn(ws, r, b, limit = 4) {
+function formulasIn(ws, r, b, limit = 4) {
     const out = { count: 0, samples: [] }
     try {
         const m = readMatrix(ws, r, b, 'formula', b.rows)
@@ -72,7 +89,7 @@ export function formulasIn(ws, r, b, limit = 4) {
 
 
 /** 日期/时间格式判定：含 y/m/d（排除纯数字与百分比格式）。 */
-export function isDateFormat(fmt) {
+function isDateFormat(fmt) {
     const s = String(fmt || '')
     if (!s || s === 'General') return false
     /* 纯数字/千分位/百分比/科学计数：都不是日期 */
@@ -83,7 +100,7 @@ export function isDateFormat(fmt) {
 
 
 /** Excel 序列值 → 日期文本（1900 日期系统，含 1900-02-29 的历史偏移）。 */
-export function serialToDateText(n) {
+function serialToDateText(n) {
     const ms = (Number(n) - 25569) * 86400000
     if (!Number.isFinite(ms)) return null
     const d = new Date(ms)
@@ -94,7 +111,7 @@ export function serialToDateText(n) {
 
 
 /** 按百分比格式估算显示值（只为让提示具体，不追求与 WPS 逐位一致）。 */
-export function percentText(v, fmt) {
+function percentText(v, fmt) {
     const m = /0\.(0+)%/.exec(String(fmt || ''))
     const dec = m ? m[1].length : 0
     return `${(Number(v) * 100).toFixed(dec)}%`
@@ -109,7 +126,7 @@ export function percentText(v, fmt) {
  *
  * @returns {null|{kind:string,cells:Array,count:number,note:string}}
  */
-export function formatRiskOf(ws, b, matrix, opt = {}) {
+function formatRiskOf(ws, b, matrix, opt = {}) {
     if (opt.noFormatProbe) return null
     const rows = matrix.length
     if (!rows) return null
@@ -228,7 +245,36 @@ export function write(target, value, opt = {}) {
     const isFormulaText = (v) => {
         if (opt.asText) return false
         if (forceFormula) return true
-        return typeof v === 'string' && v.startsWith('=')
+        return typeof v === 'string' && v.trimStart().startsWith('=')
+    }
+
+    // 写前拦住传统 CSE 数组公式（如 SMALL(IF(...))），并做未加引号表名自动修复 + 语法配平预检
+    const healAndValidateFormula = (f) => {
+        let out = f
+        try {
+            const wbSheets = sheetNames(book ? bookByName(book) : workbook())
+            out = autoQuoteSheetNamesInFormula(out, wbSheets)
+        } catch { /* ignore */ }
+        const syn = validateFormulaSyntax(out)
+        if (!syn.ok) {
+            throw codedError('EFORMULA_SYNTAX', `公式语法错误：${syn.reason}（${out.slice(0, 80)}）`, {
+                hint: '请检查公式括号配对、双引号与单引号表名闭合后再写入。'
+            })
+        }
+        if (!opt.allowArrayFormula) {
+            assertNoLegacyCseArrayFormula(out)
+            assertNoMonsterCrossSheetFormula(out)
+        }
+        return out
+    }
+    if (!opt.asText) {
+        if (Array.isArray(value)) {
+            value = value.map((item) => Array.isArray(item)
+                ? item.map((v) => (typeof v === 'string' && (forceFormula || v.trimStart().startsWith('=')) ? healAndValidateFormula(v) : v))
+                : (typeof item === 'string' && (forceFormula || item.trimStart().startsWith('=')) ? healAndValidateFormula(item) : item))
+        } else if (typeof value === 'string' && (forceFormula || value.trimStart().startsWith('='))) {
+            value = healAndValidateFormula(value)
+        }
     }
 
     const setCell = (row, col, v) => {
@@ -252,7 +298,7 @@ export function write(target, value, opt = {}) {
             try { cell.Formula = `'${v}` } catch { cell.Value2 = String(v) }
             return
         }
-        if (isFormulaText(v)) cell.Formula = v
+        if (isFormulaText(v)) setCellFormulaSmart(cell, v)
         else cell.Value2 = v
     }
 
@@ -306,22 +352,6 @@ export function write(target, value, opt = {}) {
     // 参差行补成矩形：[[a,b,c],[d]] 直接写只会写一半
     const rect = toRect(matrix)
     matrix = rect.matrix
-
-    /*
-     * 外部引用预检（写之前）。
-     *
-     * 引用一本**已打开**的簿、但那本簿里没有这张表 —— 公式必然 #REF!。
-     * 等到写完再回报 externalRefs 已经太晚：值已经落表，还得再改一次。
-     */
-    const extAudit = externalRefAudit(matrix, { deep: true })
-    if (extAudit && extAudit.badSheets.length) {
-        const bad = extAudit.badSheets[0]
-        throw codedError('EBADREF',
-            `公式引用了「${bad.book}」里不存在的表「${bad.sheet}」（${bad.ref}）`, {
-            hint: `该簿有：${bad.available.join('、') || '（无）'}。` +
-                '要么改公式里的表名，要么先把那张表建出来；本次没有写入任何内容。'
-        })
-    }
 
     /*
      * 广播时的 {sheet} 占位符：块内公式按目标表名替换。
@@ -379,6 +409,22 @@ export function write(target, value, opt = {}) {
             if (out.includes('{row')) out = out.replace(/\{row(?::(\d+))?\}/g, (m, n) => rowAt(n))
             return out
         }))
+    }
+
+    /*
+     * 外部引用预检（写之前，且放在占位符替换之后，避免 {sheet} 被误检）。
+     *
+     * 引用一本**已打开**的簿、但那本簿里没有这张表 —— 公式必然 #REF!。
+     * 等到写完再回报 externalRefs 已经太晚：值已经落表，还得再改一次。
+     */
+    const extAudit = externalRefAudit(matrix, { deep: true })
+    if (extAudit && extAudit.badSheets.length) {
+        const bad = extAudit.badSheets[0]
+        throw codedError('EBADREF',
+            `公式引用了「${bad.book}」里不存在的表「${bad.sheet}」（${bad.ref}）`, {
+            hint: `该簿有：${bad.available.join('、') || '（无）'}。` +
+                '要么改公式里的表名，要么先把那张表建出来；本次没有写入任何内容。'
+        })
     }
 
     // 越界校验：数组数据不能超出目标区域，否则会静默写到区域外的单元格
@@ -452,7 +498,7 @@ export function write(target, value, opt = {}) {
         : { count: 0, samples: [] }
 
     const allPlain = flat.length > 0 && flat.every(
-        (v) => v !== null && v !== undefined && !isFormulaText(v)
+        (v) => v !== null && v !== undefined && v !== '' && !isFormulaText(v)
     )
     const sameShape = matrix.length === b.rows &&
         (matrix[0] ? matrix[0].length : 0) === b.cols
@@ -515,7 +561,25 @@ export function write(target, value, opt = {}) {
         ? flat.filter((v) => typeof v === 'string' && v.trimStart().startsWith('=')).length
         : 0
 
+    const colSpan = b.col1 === b.col2 ? numToCol(b.col1) : `${numToCol(b.col1)}:${numToCol(b.col2)}`
+    const nonBlankSamples = []
+    let nonBlankTotal = 0
+    for (let i = 0; i < flat.length; i++) {
+        const v = flat[i]
+        if (v === null || v === undefined || v === '') continue
+        nonBlankTotal++
+        if (nonBlankSamples.length < 3) {
+            const s = String(v).replace(/\s+/g, ' ').trim()
+            nonBlankSamples.push(s.length > 24 ? `${s.slice(0, 24)}…` : s)
+        }
+    }
+    const valuePreview = nonBlankSamples.length
+        ? `${nonBlankSamples.join(', ')}${nonBlankTotal > nonBlankSamples.length ? '…' : ''}`.slice(0, 72)
+        : ''
+
     const tail = {
+        columns: colSpan,
+        ...(valuePreview ? { valuePreview } : {}),
         ...(normalized ? { normalized } : {}),
         ...(rect.padded ? { paddedRows: rect.padded } : {}),
         ...(expandedFrom ? { expandedFrom, expandNote: `地址从 ${expandedFrom} 自动扩到 ${addr}（按数组形状）` } : {}),
@@ -625,6 +689,26 @@ export function write(target, value, opt = {}) {
             }
         }
         const ext = extAudit
+        let layoutHint = ''
+        if (rows >= 2 && cols >= 2) {
+            let maxDispWidth = 0
+            for (const row of matrix) {
+                if (!Array.isArray(row)) continue
+                for (const cell of row) {
+                    if (typeof cell !== 'string') continue
+                    const s = cell.trim()
+                    if (!s || s.startsWith('=')) continue
+                    let w = 0
+                    for (let i = 0; i < s.length; i++) w += s.charCodeAt(i) > 127 ? 2 : 1
+                    if (w > maxDispWidth) maxDispWidth = w
+                    if (maxDispWidth >= 12) break
+                }
+                if (maxDispWidth >= 12) break
+            }
+            if (maxDispWidth >= 12) {
+                layoutHint = '写入区域包含较长中文/文本标签，建议随后调用 auto_fit({ address }) 避免列宽不足导致文字被遮挡。'
+            }
+        }
         return {
             ...out,
             /*
@@ -637,6 +721,7 @@ export function write(target, value, opt = {}) {
             ...(bakFields || {}),
             ...(v ? { verify: v } : {}),
             ...(headerMismatch ? { headerMismatch, headerMismatchNote: headerMismatch.note } : {}),
+            ...(layoutHint ? { layoutHint } : {}),
             ...(extra || {}),
             ...(ext ? {
                 externalRefs: {
@@ -794,7 +879,7 @@ export function write(target, value, opt = {}) {
  *
  * @returns {{ok:boolean, rows:number, checked:number, mismatches?:Array}}
  */
-export function verifyWrittenBlock(ws, b, matrix, opt = {}) {
+function verifyWrittenBlock(ws, b, matrix, opt = {}) {
     const rows = matrix.length
     const cols = Math.max(1, ...matrix.map((row) => (row || []).length))
     /*
@@ -1107,17 +1192,23 @@ export function writeSheets(sheets, target, value, opt = {}) {
 /**
  * 按 Excel 填充直觉平移公式里的相对引用。
  * 给 "=A2*B2" 填 C2:C100 时应像拖填充柄那样逐行递增，而不是复制 99 次同一串。
- * 只平移相对引用（$ 绝对引用不动），双引号内的字面量不处理。
+ * 只平移相对引用（$ 绝对引用不动）；跳过字符串字面量（"..."）、带引号表名（'...'）、
+ * 未加引号表名（Q1! / Sheet1!）、函数名（LOG10(）、科学计数法（1E5），并兼容小写单元格引用。
  */
 export function shiftRelativeRefs(template, dRow, dCol) {
     if (!dRow && !dCol) return template
-    return template.replace(
-        /("[^"]*")|(\$?)([A-Z]{1,3})(\$?)(\d+)(?![A-Z0-9(])/g,
-        (whole, literal, colAbs, col, rowAbs, row) => {
-            if (literal) return literal
-            let nextCol = col
-            let nextRow = Number(row)
-            if (!colAbs && dCol) nextCol = numToCol(Math.max(1, colToNum(col) + dCol))
+    const src = String(template || '')
+    return src.replace(
+        /("(?:""|[^"])*")|('(?:''|[^'])*')|(\[[^\]]*\])|([^\s'"(),+\-*/^&<>=:!]+!)|(?<![A-Za-z0-9_.])(\$?)([A-Za-z]{1,3})(\$?)(\d{1,7})(?![A-Za-z0-9_(!])/g,
+        (whole, literal, quotedSheet, bookRef, sheetPrefix, colAbs, col, rowAbs, row) => {
+            if (literal || quotedSheet || bookRef || sheetPrefix) return whole
+            const upCol = col.toUpperCase()
+            const colN = colToNum(upCol)
+            const rowN = Number(row)
+            if (colN < 1 || colN > MAX_COL || rowN < 1 || rowN > 1048576) return whole
+            let nextCol = upCol
+            let nextRow = rowN
+            if (!colAbs && dCol) nextCol = numToCol(Math.max(1, colN + dCol))
             if (!rowAbs && dRow) nextRow = Math.max(1, nextRow + dRow)
             return `${colAbs}${nextCol}${rowAbs}${nextRow}`
         }
@@ -1126,7 +1217,7 @@ export function shiftRelativeRefs(template, dRow, dCol) {
 
 
 /** 公式模板里出现任意占位符时，走显式替换而不是相对平移。 */
-export const PLACEHOLDER_RE = /\{(?:row|col|colLetter)(?:Abs)?(?:[+-]\d+)?\}|\{cell\}/
+const PLACEHOLDER_RE = /\{(?:row|col|colLetter)(?:Abs)?(?:[+-]\d+)?\}|\{cell\}/
 
 
 /**
@@ -1136,13 +1227,13 @@ export const PLACEHOLDER_RE = /\{(?:row|col|colLetter)(?:Abs)?(?:[+-]\d+)?\}|\{c
  * 但「目标 A 列（序号）取源 B 列」就没法表达 —— 只能拆成两次填充。
  * 加个 ±n 就让一列模板能覆盖整行。
  */
-export const COL_TOKEN_RE = /\{colLetter(Abs)?([+-]\d+)?\}/g
+const COL_TOKEN_RE = /\{colLetter(Abs)?([+-]\d+)?\}/g
 
-export const COLNUM_TOKEN_RE = /\{col(Abs)?([+-]\d+)?\}/g
+const COLNUM_TOKEN_RE = /\{col(Abs)?([+-]\d+)?\}/g
 
 
 /** 单次批量填充的格数上限。整列是 104 万格，无脑填会写出天量公式。 */
-export const MAX_FILL_CELLS = 20000
+const MAX_FILL_CELLS = 20000
 
 
 /**
@@ -1150,7 +1241,7 @@ export const MAX_FILL_CELLS = 20000
  * 真机上 =B{row}*{colLetter} 填出 =B2*F（B2 乘以名称 F），WPS 不报错，
  * 只是全算成空值。规则：{colLetter} 后必须紧跟 {row}/{rowAbs}、数字或 $。
  */
-export function assertColLetterUsable(template) {
+function assertColLetterUsable(template) {
     const RE = /\{colLetter(?:Abs)?(?:[+-]\d+)?\}/g
     let m
     while ((m = RE.exec(template))) {
@@ -1159,7 +1250,7 @@ export function assertColLetterUsable(template) {
         if (/^(?:\{row|\{rowAbs|\$?\d)/.test(after)) continue
         throw codedError('EFORMULA',
             `模板里的 {colLetter} 只展开成列字母，不含行号，会写出非法引用（如 =B2*F）。`, {
-            hint: '要行号就显式带上：=B{row}*{colLetter}{row}，或用 {cell} 直接得到完整地址（如 F2）。' +
+            hint: '本行本列请直接用 {cell}（如 F2）；要引用本列其他行，请在 {colLetter} 后显式带行号（如 {colLetter}$2 或 {colLetter}{row}）。' +
                 `\n当前模板：${template}`
         })
     }
@@ -1167,13 +1258,95 @@ export function assertColLetterUsable(template) {
 
 
 /**
+ * 拦截传统 CSE 数组公式（SMALL(IF(...)) / LARGE(IF(...)) / INDEX(...,MATCH(1,(...)*(...),0))）。
+ *
+ * 血泪教训（真机 390 消息卡死事故）：
+ * 通过普通 Range.Formula 写入 SMALL(IF(团队报名!$E$2:$E$1791="新疆",ROW(...)),ROW()-1) 在 WPS 里
+ * 不会按数组公式（CSE）求值，不仅会导致跨行串省错数（把河南/陕西算进新疆表），
+ * 铺满 30 张表 × 229 行 × 9 列（61,830 格）后，任意增删表都会触发上亿次全簿重算直接把 WPS 卡死。
+ */
+function assertNoLegacyCseArrayFormula(formula) {
+    const f = String(formula || '')
+    if (!f) return
+    const cseSmallLarge = /\b(?:SMALL|LARGE)\s*\(\s*IF\s*\(/i.test(f)
+    const cseIndexMatch = /\bINDEX\s*\([^()]*,\s*MATCH\s*\(\s*1\s*,\s*\([^)]*=\s*[^)]*\)\s*\*/i.test(f)
+    const cseAggIf = /\b(?:MAX|MIN|AVERAGE|MEDIAN|SUM|STDEV(?:\.[SP])?)\s*\(\s*IF\s*\(/i.test(f)
+    if (!cseSmallLarge && !cseIndexMatch && !cseAggIf) return
+    const pattern = cseSmallLarge
+        ? 'SMALL/LARGE(IF(...))'
+        : (cseIndexMatch ? 'INDEX(..., MATCH(1, (条件1)*(条件2), 0))' : 'MAX/MIN/AVERAGE/MEDIAN/SUM(IF(...))')
+    throw codedError('ECSE_ARRAY',
+        `已拦截传统 CSE 数组公式写法（${pattern}）：通过普通公式接口写入 WPS 不会按数组公式求值，在老版 WPS/Excel 上必然静默错数或返回 #VALUE!，且批量填充会引发全簿重算卡死 WPS。`, {
+        hint: cseAggIf
+            ? '条件最值/均值/求和请改用原生非数组函数：MAXIFS / MINIFS / AVERAGEIFS / SUMIFS，或直接用 link_formulas({ mode:"group_metrics" }) / profile_range({ groupBy, aggs })。'
+            : ('请勿用数组公式提取/拆表！改用 filter_to_sheet 一次完成：\n' +
+                '· 纯值拆分/合并去重：filter_to_sheet({ sources:["团队报名!A1:H1791","个人报名!A1:H220"], splitBy:"省份", dedupeBy:["学号","姓名"], sourceColumn:"报名类型" })\n' +
+                '· 动态联动（总表→各分表，每表仅 1 个 FILTER 格）：加 linkMode:"filter", target:"总表"\n' +
+                '· 按条件导出到单张新表：filter_to_sheet({ source:"Sheet1!A1:H100", filter:"省份=\\"新疆\\"", target:"新疆" })'),
+        formula: f.slice(0, 160)
+    })
+}
+
+/**
+ * 拦截「多层跨表嵌套 IFERROR / 超长跨表公式 / 跨表扫描 ≥5 万行」的怪物公式炸弹。
+ *
+ * 真机事故（2026-12-24 30 省联动）：模型往总表写入 2,692 字符、30 层嵌套
+ * `IFERROR(IF('山东'!A2="","",INDEX('山东'!A$2:A$100000,ROW()-1)), ...)` ——
+ * 不仅每层都用 ROW()-1 逻辑全错（永远只取首省），而且每格扫描 30 表 × 10 万行导致严重卡顿。
+ */
+function assertNoMonsterCrossSheetFormula(formula) {
+    const f = String(formula || '').trim()
+    if (!f) return
+
+    const isModernDynamic = /^=\s*(?:LET|VSTACK|HSTACK|FILTER|CHOOSECOLS|SORT|UNIQUE)\s*\(/i.test(f)
+    const sheetRefs = (f.match(/!/g) || []).length
+    const ifErrorCount = (f.match(/\bIFERROR\s*\(/gi) || []).length
+
+    // 1) 多层跨表嵌套 IFERROR（>= 5 层且涉及 >= 4 个跨表引用）
+    if (ifErrorCount >= 5 && sheetRefs >= 4) {
+        throw codedError('EFORMULA_MONSTER',
+            `已拦截跨表多层嵌套怪物公式（含 ${ifErrorCount} 层 IFERROR 与 ${sheetRefs} 处跨表引用，长 ${f.length} 字符）：这种写法既极易逻辑串行，又会拖慢全簿重算。`, {
+            hint: '请勿手搓多层 IFERROR/INDEX 跨表联动！直接一步调用 filter_to_sheet：\n' +
+                '· 总表 → 各分表动态联动（最推荐，每分表仅 1 个 =FILTER 公式格）：filter_to_sheet({ sources:[...], dedupeBy:[...], splitBy:"省份", target:"总表", linkMode:"filter" })（若已有总表直接传 source:"总表!A1:J2005", splitBy:"省份", linkMode:"filter"）\n' +
+                '· 各分表 → 总表动态联动（总表仅 1 个 =LET+VSTACK 公式格）：filter_to_sheet({ sources:["山东","河南",...], target:"总表", linkMode:"vstack" })\n' +
+                '· 纯值一键同步（老版 WPS 100% 兼容）：省略 linkMode 直接调用 filter_to_sheet。',
+            formula: f.slice(0, 160)
+        })
+    }
+
+    // 2) 非现代动态数组的超长跨表公式（> 900 字符且涉及 >= 4 处跨表引用）
+    if (!isModernDynamic && f.length > 900 && sheetRefs >= 4) {
+        throw codedError('EFORMULA_MONSTER',
+            `已拦截超长跨表公式（长 ${f.length} 字符，含 ${sheetRefs} 处跨表引用）：请勿手拼几十张表的巨型公式。`, {
+            hint: '多表联动请直接调用 filter_to_sheet({ linkMode:"filter" | "vstack", ... }) 一步生成标准单格动态数组公式，或省略 linkMode 做纯值一键同步。',
+            formula: f.slice(0, 160)
+        })
+    }
+
+    // 3) 跨表引用硬写超大行数跨度（>= 50,000 行，如 '山东'!A$2:A$100000）
+    const hugeRe = /!\$?[A-Za-z]{1,3}\$?(\d+):\$?[A-Za-z]{1,3}\$?(\d+)/g
+    let m
+    while ((m = hugeRe.exec(f))) {
+        const span = Math.abs(Number(m[2]) - Number(m[1]))
+        if (span >= 50000) {
+            throw codedError('EFORMULA_HUGE_RANGE',
+                `已拦截跨表超大行数公式引用（${m[0]}，跨度 ${span + 1} 行）：跨表扫描数万到十万行会引发严重卡顿。`, {
+                hint: '请按实际数据行数加合理余量（如实际行数 + 300~500 行），或直接调用 filter_to_sheet({ linkMode:"filter" | "vstack", ... }) 由工具自动计算安全范围并生成联动公式。',
+                formula: f.slice(0, 160)
+            })
+        }
+    }
+}
+
+/**
  * 在「关掉自动重算 + 暂停屏幕刷新」的状态下执行 fn。
- * WPS 每写一个公式都会重算：批量填 5000 个公式时时间几乎全花在这上面
- * （实测 4.5 秒）。临时切手动、写完统一算一次能省掉绝大部分。
+ * WPS 每写一个公式都会重算：批量填 5000 个公式或删建多张表时时间几乎全花在这上面。
+ * 临时切手动、写完按 opt.recalc 决定是否统一算一次（纯值写入/删建表传 recalc:false，避免触发无关大公式重算卡死）。
  * 这些开关各版本差异大，全部 try 兜住，拿不到就退化成什么都不改。
  */
-export function withCalcOff(fn) {
+export function withCalcOff(fn, opt = {}) {
     const A = app()
+    const doRecalc = opt.recalc !== false
     let prevCalc
     let prevScreen
     let manual = false
@@ -1200,6 +1373,8 @@ export function withCalcOff(fn) {
         }
         if (manual) {
             try { A.Calculation = prevCalc } catch { /* ignore */ }
+        }
+        if (doRecalc && (manual || prevCalc === CALC_MANUAL)) {
             try { A.Calculate() } catch { /* ignore */ }
         }
     }
@@ -1216,7 +1391,7 @@ export function fillFormula(target, formulaTemplate, opt = {}) {
     const { ws, r, addr, sheetName: sn, book, hadBook } = range(target)
     assertWritable(book ? bookByName(book) : workbook(), ws)
     if (typeof formulaTemplate !== 'string' || !formulaTemplate) {
-        throw new Error('公式模板必须是非空字符串')
+        throw codedError('EARGS', '公式模板必须是非空字符串', { hint: '示例："=A{row}*B{row}" 或 "=SUM(B2:D2)"。' })
     }
 
     let b = rangeBounds(r)
@@ -1251,7 +1426,21 @@ export function fillFormula(target, formulaTemplate, opt = {}) {
     const baseRow = Number.isFinite(opt.baseRow) ? opt.baseRow : b.row1
     const baseCol = Number.isFinite(opt.baseCol) ? opt.baseCol : b.col1
 
+    try {
+        const wbSheets = sheetNames(book ? bookByName(book) : workbook())
+        formulaTemplate = autoQuoteSheetNamesInFormula(formulaTemplate, wbSheets)
+    } catch { /* ignore */ }
+    const tmplSyn = validateFormulaSyntax(formulaTemplate)
+    if (!tmplSyn.ok) {
+        throw codedError('EFORMULA_SYNTAX', `公式模板语法错误：${tmplSyn.reason}（${formulaTemplate.slice(0, 80)}）`, {
+            hint: '请检查公式模板的括号配对、双引号与单引号表名闭合后再填充。'
+        })
+    }
     assertColLetterUsable(formulaTemplate)
+    if (!opt.allowArrayFormula) {
+        assertNoLegacyCseArrayFormula(formulaTemplate)
+        assertNoMonsterCrossSheetFormula(formulaTemplate)
+    }
 
     /*
      * 相对填充会把公式里的相对引用整体平移（这是 Excel 语义，本身没错），
@@ -1287,7 +1476,7 @@ export function fillFormula(target, formulaTemplate, opt = {}) {
         const line = []
         for (let col = b.col1; col <= b.col2; col++) {
             const f = buildFormula(row, col)
-            const self = referencesCell(f, row, col)
+            const self = referencesCell(f, row, col, sn)
             if (self) {
                 /*
                  * 自引用最常见的成因不是「想算自己」，而是**想跨表取数却忘了写表名**。
@@ -1360,18 +1549,20 @@ export function fillFormula(target, formulaTemplate, opt = {}) {
         const block = allRows.slice(rowStart - b.row1, rowEnd - b.row1 + 1)
         const cellCount = (rowEnd - rowStart + 1) * b.cols
         if (cellCount === 1) {
-            // 单格必须传标量，传 [[x]] 在部分版本上会写不进去
-            ws.Range(cellRef(rowStart, b.col1)).Formula = block[0][0]
+            // 单格必须传标量，传 [[x]] 在部分版本上会写不进去；现代动态数组走 Formula2
+            setCellFormulaSmart(ws.Range(cellRef(rowStart, b.col1)), block[0][0])
         } else {
             const sub = ws.Range(`${cellRef(rowStart, b.col1)}:${cellRef(rowEnd, b.col2)}`)
+            const needFormula2 = block.some((row) => row.some((f) => hasDynamicArrayFn(f)))
             try {
-                sub.Formula = block
+                if (needFormula2 && 'Formula2' in sub) sub.Formula2 = block
+                else sub.Formula = block
             } catch {
                 // 极少数版本对数组赋值支持不完整：退回逐格，但只在这一块内
                 usedBulkWrite = false
                 for (let i = 0; i < block.length; i++) {
                     for (let j = 0; j < block[i].length; j++) {
-                        cellAt(ws, rowStart + i, b.col1 + j).Formula = block[i][j]
+                        setCellFormulaSmart(cellAt(ws, rowStart + i, b.col1 + j), block[i][j])
                     }
                 }
             }
@@ -1400,6 +1591,54 @@ export function fillFormula(target, formulaTemplate, opt = {}) {
     try { app().Calculate() } catch { /* 个别版本不支持整体重算，读回时是上次的值 */ }
     const health = probeFormulaHealth(ws, b, b.rows)
 
+    // 把重算后的实际值附到 preview / previewRows：小模型直接看到计算结果，不必再白跑 read_range + recalculate
+    const readCellVal = (rIdx, cIdx) => {
+        try {
+            const v = cellAt(ws, rIdx, cIdx).Value2
+            return v === undefined ? null : v
+        } catch { return null }
+    }
+    for (const p of previewCols) {
+        const m = /^([A-Z]+)(\d+)$/.exec(p.cell)
+        if (m) p.value = readCellVal(Number(m[2]), colToNum(m[1]))
+    }
+    const previewRowsOut = b.rows > 1 ? [
+        { cell: cellRef(b.row1, b.col1), formula: buildFormula(b.row1, b.col1), value: readCellVal(b.row1, b.col1) },
+        { cell: cellRef(b.row2, b.col1), formula: buildFormula(b.row2, b.col1), value: readCellVal(b.row2, b.col1) }
+    ] : null
+
+    // 检测「填了新公式列但忘了写表头」（如 A1:E9 写了表头与数据，再填 F2:F9 却漏了 F1）
+    let missingHeaderWarning = ''
+    if (b.row1 >= 2 && b.row1 <= 3 && b.cols === 1 && b.col1 > 1) {
+        try {
+            const above = readCellVal(b.row1 - 1, b.col1)
+            const leftHead = readCellVal(b.row1 - 1, b.col1 - 1)
+            if (isBlankValue(above) && !isBlankValue(leftHead)) {
+                const headCell = cellRef(b.row1 - 1, b.col1)
+                const leftCell = cellRef(b.row1 - 1, b.col1 - 1)
+                missingHeaderWarning = `注意：你在 ${cellRef(b.row1, b.col1)}:${cellRef(b.row2, b.col2)} 填了公式列，但上方表头格 ${headCell} 当前为空（左邻 ${leftCell} 为「${String(leftHead).slice(0, 20)}」），别忘了用 write_range 给 ${headCell} 补写列标题。`
+            }
+        } catch { /* ignore */ }
+    }
+
+    // 检测「填了新公式列但上方留了一大片空行」（如表头在 A1，A2:A7 全空却从 A8 起填）
+    let leadingBlankGapWarning = ''
+    if (b.row1 >= 4) {
+        try {
+            const topHead = readCellVal(1, b.col1)
+            if (!isBlankValue(topHead)) {
+                let allBlankBetween = true
+                const gapEnd = Math.min(b.row1 - 1, 20)
+                for (let rr = 2; rr <= gapEnd; rr++) {
+                    if (!isBlankValue(readCellVal(rr, b.col1))) { allBlankBetween = false; break }
+                }
+                if (allBlankBetween) {
+                    leadingBlankGapWarning = `注意：${cellRef(b.row1, b.col1)} 上方的 ${cellRef(2, b.col1)}:${cellRef(b.row1 - 1, b.col1)} 均为空白，表头在 ${cellRef(1, b.col1)}（${String(topHead).slice(0, 16)}），请核对是否行号写偏（多半应从第 2 行起填）。`
+                }
+            }
+        } catch { /* ignore */ }
+    }
+
     /* 填公式也是写块：登记后 list_blocks 才能回答「这块公式是什么时候填的」 */
     try {
         recordBlock({
@@ -1422,12 +1661,9 @@ export function fillFormula(target, formulaTemplate, opt = {}) {
         sample: previewCols[0].formula,
         preview: previewCols,
         /* 竖向填充只看首行不够：末行公式是否跟着行号走，是「拖拽填充」最容易错的地方 */
-        ...(b.rows > 1 ? {
-            previewRows: [
-                { cell: cellRef(b.row1, b.col1), formula: buildFormula(b.row1, b.col1) },
-                { cell: cellRef(b.row2, b.col1), formula: buildFormula(b.row2, b.col1) }
-            ]
-        } : {}),
+        ...(previewRowsOut ? { previewRows: previewRowsOut } : {}),
+        ...(missingHeaderWarning ? { headerWarning: missingHeaderWarning } : {}),
+        ...(leadingBlankGapWarning ? { leadingBlankGapWarning } : {}),
         // 覆盖了多少非空格：静默覆盖是「数据莫名其妙没了」的典型来源
         ...(overwritten ? {
             overwritten,
@@ -1442,8 +1678,8 @@ export function fillFormula(target, formulaTemplate, opt = {}) {
          * 体检结论优先走 warning（模型更容易注意到），结构化的 settled 同时给出，
          * 便于 batch 汇总成 formulaCheck。
          */
-        ...(shiftInfo?.warning || health.warnings.length ? {
-            warning: [shiftInfo?.warning, ...health.warnings].filter(Boolean).join('；')
+        ...(shiftInfo?.warning || leadingBlankGapWarning || health.warnings.length ? {
+            warning: [shiftInfo?.warning, leadingBlankGapWarning, ...health.warnings].filter(Boolean).join('；')
         } : {}),
         ...(health.settled ? {
             settled: health.settled,
@@ -1473,6 +1709,7 @@ export function fillFormula(target, formulaTemplate, opt = {}) {
  */
 export function pasteValues(target, opt = {}) {
     const { ws, r, addr, sheetName: sn, book, hadBook } = range(target)
+    if (!opt.to) assertWritable(book ? bookByName(book) : workbook(), ws)
     const rawB = rangeBounds(r)
     const c = clipToUsed(ws, r, rawB)
     const b = c.b
@@ -1516,7 +1753,7 @@ export function pasteValues(target, opt = {}) {
     if (opt.to) {
         const dst = parseTarget(opt.to, sn)
         const dwb = dst.book ? bookByName(dst.book) : workbook()
-        const existed = !!(dwb && dst.sheetName && dwb.Sheets.Item(dst.sheetName))
+        const existed = !!(dwb && dst.sheetName && hasSheet(dwb, dst.sheetName))
         // 目标表不存在且没开 createSheet：明确说清楚，而不是抛一句「工作表不存在」
         if (dst.sheetName && !existed && !opt.createSheet) {
             throw codedError('ENOENT', `目标工作表不存在：「${dst.sheetName}」` +
@@ -1526,6 +1763,7 @@ export function pasteValues(target, opt = {}) {
             })
         }
         const ds = sheetOrCreateIn(dwb, dst.sheetName, !!opt.createSheet)
+        assertWritable(dwb, ds)
         createdTarget = !existed && !!dst.sheetName
         const da = String(dst.addr || '').trim() || 'A1'
         const dr = ds.Range(da)
@@ -1631,7 +1869,7 @@ export function fillSeries(target, opt = {}) {
  * 两个工具的字段必须同名同义，否则模型要记两套规则。
  * @param {boolean} [opt.hintNext] 是否附「从哪继续」
  */
-export function fillLimitTail(sn, b, requested, truncated, opt = {}) {
+function fillLimitTail(sn, b, requested, truncated, opt = {}) {
     if (!truncated) return { truncated: false }
     const remaining = Math.max(0, requested.rows - b.rows)
     const next = `${sn}!${cellRef(b.row2 + 1, b.col1)}:${cellRef(b.row2 + remaining, b.col2)}`
@@ -1649,7 +1887,7 @@ export function fillLimitTail(sn, b, requested, truncated, opt = {}) {
  * 单次填充的格数上限：超了就按列数换算成能填几行。
  * fill_formula 与 fill_series 的上限和截法必须一致，只在实现里写一次。
  */
-export function capToFillLimit(b) {
+function capToFillLimit(b) {
     if (b.rows * b.cols <= MAX_FILL_CELLS) return null
     const maxRows = Math.max(1, Math.floor(MAX_FILL_CELLS / Math.max(1, b.cols)))
     const row2 = Math.min(b.row2, b.row1 + maxRows - 1)
@@ -1658,22 +1896,6 @@ export function capToFillLimit(b) {
      * 这里「不返回 null」是刻意的 —— 与改动前的行为逐字一致。
      */
     return { ...b, row2, rows: row2 - b.row1 + 1 }
-}
-
-
-/**
- * 把超大区域收缩到实际数据区。
- *
- * clear / format 这类操作会逐格生效，对「整列」这种 104 万格的区域直接下手
- * 会把 WPS 卡住几十秒。收缩到真实数据范围，语义上也正是用户想要的
- * （「把这一列清空」= 把有内容的部分清空）。
- */
-export function clipToUsed(ws, r, b, limit = 200000) {
-    if (b.rows * b.cols <= limit) return { r, b, clipped: false }
-    const nb = shrinkToUsed(ws, b)
-    if (!nb) return { r, b, clipped: false }
-    const addr = `${cellRef(nb.row1, nb.col1)}:${cellRef(nb.row2, nb.col2)}`
-    return { r: ws.Range(addr), b: nb, clipped: addr }
 }
 
 
@@ -1695,130 +1917,8 @@ export function clear(target, opt = {}) {
 }
 
 
-/**
- * 格式化区域。
- * 支持 numberFormat / bold / size / color / bgColor / align / wrapText /
- * columnWidth / rowHeight，以及 border 与 conditional。
- */
-export function format(target, fmt = {}) {
-    const { ws, r, addr, sheetName: sn, book } = range(target)
-    assertWritable(book ? bookByName(book) : workbook(), ws)
-    /* 备份表只读：设个格式也会让「原样还原」变味，直接拦下并指向原表 */
-    if (String(sn).startsWith(BACKUP_PREFIX)) {
-        throw codedError('EBACKUPSHEET', `「${sn}」是自动备份表，不能改格式`, {
-            hint: `备份必须保持原样。要给原表设格式请写「${backupSourceOf(sn)}」。`
-        })
-    }
-    // 整列设格式前先收缩到数据区，否则给 104 万格逐个刷格式会卡住 WPS
-    const c = clipToUsed(ws, r, rangeBounds(r))
-    const t = c.r
-
-    /*
-     * 逐项回报「哪些真的做了、哪些没认出来」。
-     * 以前只回 {border:"thin"}，另外四项落没落地完全无法核对 ——
-     * 用户只能靠眼睛看，模型也只能瞎猜。
-     */
-    const applied = []
-    const skipped = []
-    const known = ['numberFormat', 'bold', 'italic', 'size', 'fontName', 'color',
-        'bgColor', 'align', 'wrapText', 'columnWidth', 'rowHeight', 'border', 'conditional']
-    for (const k of Object.keys(fmt || {})) if (!known.includes(k)) skipped.push(k)
-
-    if (fmt.numberFormat !== undefined) { t.NumberFormat = fmt.numberFormat; applied.push('numberFormat') }
-    if (fmt.bold !== undefined) { t.Font.Bold = !!fmt.bold; applied.push('bold') }
-    if (fmt.italic !== undefined) { t.Font.Italic = !!fmt.italic; applied.push('italic') }
-    if (fmt.size !== undefined) { t.Font.Size = Number(fmt.size); applied.push('size') }
-    if (fmt.fontName !== undefined) { t.Font.Name = fmt.fontName; applied.push('fontName') }
-    if (fmt.color !== undefined) { t.Font.Color = toBgr(fmt.color); applied.push('color') }
-    if (fmt.bgColor !== undefined) { t.Interior.Color = toBgr(fmt.bgColor); applied.push('bgColor') }
-    if (fmt.align !== undefined) {
-        const map = { left: -4131, center: -4108, right: -4152 }
-        t.HorizontalAlignment = map[String(fmt.align).toLowerCase()] ?? -4108
-        applied.push('align')
-    }
-    if (fmt.wrapText !== undefined) { t.WrapText = !!fmt.wrapText; applied.push('wrapText') }
-    if (fmt.columnWidth !== undefined) { t.ColumnWidth = Number(fmt.columnWidth); applied.push('columnWidth') }
-    if (fmt.rowHeight !== undefined) { t.RowHeight = Number(fmt.rowHeight); applied.push('rowHeight') }
-
-    const extra = {}
-    if (fmt.border !== undefined) {
-        extra.border = applyBorder(t, fmt.border)
-        applied.push('border')
-    }
-    if (fmt.conditional !== undefined) {
-        const n = applyConditional(t, fmt.conditional)
-        // 回规则原文，而不是只回一个数字
-        extra.conditional = {
-            rules: n,
-            rule: typeof fmt.conditional === 'string'
-                ? fmt.conditional
-                : (fmt.conditional && (fmt.conditional.formula || JSON.stringify(fmt.conditional)))
-        }
-        applied.push('conditional')
-    }
-
-    return {
-        sheet: sn,
-        /* 跨簿设格式后要能核对落在哪本簿 */
-        ...(book ? { book } : {}),
-        address: addr,
-        /*
-         * 格式类工具与读/写用同一套截断字段：
-         * 整列设格式会被收缩到数据区，这同样属于「只做了一部分」，
-         * 不能只有 clippedTo 一个私有字段，否则模型要记第二套规则。
-         */
-        ...truncTail({
-            truncated: !!c.clipped,
-            // 这里不给 nextAddress：收缩后「做完的区域」就是 c.clipped，
-            // 把它当「下一段」会指回已经做完的地方
-            note: c.clipped
-                ? `整列/整行已收缩到数据区 ${c.clipped}（避免给百万空格外刷格式），只有该区域被设了格式。`
-                : ''
-        }),
-        applied,
-        ...(skipped.length ? {
-            skipped,
-            skippedNote: `这些格式项不认识，已原样忽略：${skipped.join('、')}。可用项：${known.join('、')}`
-        } : {}),
-        ...extra,
-        ...(c.clipped ? { clippedTo: c.clipped } : {})
-    }
-}
-
-
-/**
- * 十六进制 RGB -> WPS 使用的 BGR 数值。
- * WPS/Excel 的 Color 属性为 BGR 顺序：0xBBGGRR
- */
-export function toBgr(hex) {
-    if (typeof hex === 'number') return hex
-    const s = String(hex).replace('#', '').trim()
-    if (!/^[0-9a-fA-F]{6}$/.test(s)) {
-        throw new Error(`非法颜色值：${hex}（应为 6 位十六进制，如 FF0000）`)
-    }
-    const r = parseInt(s.slice(0, 2), 16)
-    const g = parseInt(s.slice(2, 4), 16)
-    const b = parseInt(s.slice(4, 6), 16)
-    return (b << 16) | (g << 8) | r
-}
-
-
-/** 合并 / 取消合并单元格。 */
-export function merge(target, on = true) {
-    const { ws, r, addr, sheetName: sn, book } = range(target)
-    assertWritable(book ? bookByName(book) : workbook(), ws)
-
-    // 单格合并：真机 WPS 允许（等于空操作），不再拦截。
-    // 之前加的「至少两格」校验属于过度防御 —— 模型先合并 A1:C1 再合并 A1
-    // 这种写法会直接报错，反而打断正常流程。
-    if (on) r.Merge()
-    else r.UnMerge()
-    return { sheet: sn, ...(book ? { book } : {}), address: addr, merged: !!on }
-}
-
-
 /** 校验工作表名，返回规范化后的名字。 */
-export function checkSheetName(name) {
+function checkSheetName(name) {
     const n = String(name ?? '').trim()
     if (!n) return n
     if (n.length > 31) {
@@ -1839,7 +1939,7 @@ export function checkSheetName(name) {
 
 
 /** 把 WPS 抛出的原始错误翻译成带码的错误。 */
-export function translateSheetError(err, ctx) {
+function translateSheetError(err, ctx) {
     const msg = String(err?.message || err)
     if (err?.code) return err
     if (/已存在|exist|重名|同名/i.test(msg)) {
@@ -1866,10 +1966,12 @@ export function translateSheetError(err, ctx) {
  * 删掉 `数据源` 后汇总表 300 个 VLOOKUP 全变 #REF!，删之前必须把引用数点出来。
  * 只扫含公式的格子（SpecialCells(-4123)），全量读会把删表拖成几秒。
  */
-export function scanSheetRefs(wb, targetName) {
+function scanSheetRefs(wb, targetName) {
     const out = { total: 0, sheets: [], scanned: 0, truncated: false }
-    const plain = `${targetName}!`
-    const quoted = `'${targetName}'!`
+    const escTarget = escapeRe(targetName)
+    const escQuotedTarget = escapeRe(String(targetName).replace(/'/g, "''"))
+    // 严格按边界匹配表名（含 '' 转义），避免 "1!" 误匹配 "Sheet1!"
+    const refRe = new RegExp(`(?:'(?:\\[[^\\]]+\\])?${escQuotedTarget}'|(?<![A-Za-z0-9_\\u4e00-\\u9fa5'])${escTarget})!`)
     const LIMIT = 20000
     const names = sheetNames(wb)
 
@@ -1911,7 +2013,8 @@ export function scanSheetRefs(wb, targetName) {
                 if (out.scanned >= LIMIT) { out.truncated = true; return }
                 out.scanned++
                 if (typeof f !== 'string' || !f.includes('!')) continue
-                if (!f.includes(plain) && !f.includes(quoted)) continue
+                const stripped = f.replace(/"(?:""|[^"])*"/g, '""')
+                if (!refRe.test(stripped)) continue
                 cells++
                 if (samples.length < 3) samples.push(`${cellRef(row, col)}: ${f.length > 80 ? `${f.slice(0, 80)}…` : f}`)
             }
@@ -1944,7 +2047,7 @@ export function scanSheetRefs(wb, targetName) {
  * @param {object} ws 工作表
  * @returns {{rows:number, cols:number, nonBlank:number, used:string}}
  */
-export function sheetDataStats(ws) {
+function sheetDataStats(ws) {
     try {
         const used = usedBounds(ws)
         if (!boxHasContent(ws, used)) return { rows: 0, cols: 0, nonBlank: 0, used: '' }
@@ -1961,7 +2064,7 @@ export function sheetDataStats(ws) {
 
 
 /** 统计区域内空格数（只在删表确认这种低频路径上用）。 */
-export function countBlanks(ws, b) {
+function countBlanks(ws, b) {
     try {
         const area = `${cellRef(b.row1, b.col1)}:${cellRef(b.row2, b.col2)}`
         const bl = ws.Range(area).SpecialCells(4)   // xlCellTypeBlanks
@@ -2020,6 +2123,7 @@ export function manageSheet(action, name, newName, opt = {}) {
     }
 
     if (act === 'add') {
+        assertWritable(wb)
         const n = checkSheetName(name)
         if (n && names.includes(n)) {
             // 给出可用的替代名，模型不用再猜
@@ -2032,6 +2136,8 @@ export function manageSheet(action, name, newName, opt = {}) {
         }
         try {
             const out = addSheet(n, wb)
+            invalidateBookNamesCache()
+            invalidateCtxCache()
             // activate 默认 false：新建表不抢当前视图，避免用户正在看的表被切走。
             // 但这件事必须明说 —— 早期不回报，模型以为建完就在新表上，接着写数据全写错地方。
             let activated = false
@@ -2071,6 +2177,7 @@ export function manageSheet(action, name, newName, opt = {}) {
          * 这是唯一一个「不可逆且影响跨表」的操作，值得多要一次确认。
          */
         const targetWs = wb.Sheets.Item(name)
+        assertWritable(wb, targetWs)
         const stats = sheetDataStats(targetWs)
         let refs = null
         try { refs = scanSheetRefs(wb, name) } catch { refs = null }
@@ -2127,7 +2234,7 @@ export function manageSheet(action, name, newName, opt = {}) {
                     backupFields = {
                         backup: info,
                         backupNote: `删除前已把「${name}」的 ${info.address} 备份到「${info.sheet}」；` +
-                            '需要时可以从这张表把数据复制回来。'
+                            `需要恢复原表时可直接调用 restore_backup({sheet:"${name}"}) 一键重建并还原。`
                     }
                 } else {
                     backupFields = { backupNote: '该表没有内容，未生成备份。' }
@@ -2143,6 +2250,8 @@ export function manageSheet(action, name, newName, opt = {}) {
 
         try {
             const out = deleteSheet(name, wb)
+            invalidateBookNamesCache()
+            invalidateCtxCache()
             /*
              * 表没了，它的块记录也必须消失。
              * 否则 `list_blocks` 一直报「思政!J1 写过」，下一轮按它去读/追加，
@@ -2181,7 +2290,10 @@ export function manageSheet(action, name, newName, opt = {}) {
         }
         try {
             const wasActive = activeSheetName(wb) === name
+            assertWritable(wb, wb.Sheets.Item(name))
             renameSheet(name, nn, wb)
+            invalidateBookNamesCache()
+            invalidateCtxCache()
             /* 块记录跟着改表名，不然「改名后原来写过的块」就再也查不到 */
             try { renameSheetBlocks({ book: bookLabel(wb), from: name, to: nn }) } catch { /* 登记簿失败不影响改名 */ }
             const fresh = sheetNames(wb)
@@ -2204,42 +2316,44 @@ export function manageSheet(action, name, newName, opt = {}) {
 }
 
 
-/** 新增工作表。 */
+/** 新增工作表（关闭自动重算与刷新，防止公式大工作簿建表触发全簿重算卡死）。 */
 export function addSheet(name, wbOverride) {
     const wb = wbOverride || workbook()
     if (!wb) throw new Error('当前没有打开的表格文档')
-    const prev = sheetName(wb.ActiveSheet)
+    return withCalcOff(() => {
+        const prev = sheetName(wb.ActiveSheet)
 
-    const ws = wb.Sheets.Add()
-    if (name) {
+        const ws = wb.Sheets.Add()
+        if (name) {
+            try {
+                ws.Name = name
+            } catch (err) {
+                // 名字冲突时不留垃圾表：先删掉再抛，否则每次重试都多一张 SheetN
+                try { ws.Delete() } catch { /* ignore */ }
+                throw err
+            }
+        }
+        const created = sheetName(ws)
+
+        // 新建后把活动表切回原来那张。
+        //
+        // Sheets.Add() 会把新表设为活动表，于是后面不带表名的操作（freeze_panes、
+        // 无地址的 read_range）全都落到这张空表上 —— 真机出现过「冻结窗格冻到
+        // 了刚建的空表」这种诡异现象。要把数据写进新表，用「表名!地址」即可。
+        let active = prev
         try {
-            ws.Name = name
-        } catch (err) {
-            // 名字冲突时不留垃圾表：先删掉再抛，否则每次重试都多一张 SheetN
-            try { ws.Delete() } catch { /* ignore */ }
-            throw err
-        }
-    }
-    const created = sheetName(ws)
+            if (prev && wb.Sheets.Item(prev)) {
+                wb.Sheets.Item(prev).Activate()
+                active = sheetName(wb.ActiveSheet)
+            }
+        } catch { /* 激活失败不影响建表结果 */ }
 
-    // 新建后把活动表切回原来那张。
-    //
-    // Sheets.Add() 会把新表设为活动表，于是后面不带表名的操作（freeze_panes、
-    // 无地址的 read_range）全都落到这张空表上 —— 真机出现过「冻结窗格冻到
-    // 了刚建的空表」这种诡异现象。要把数据写进新表，用「表名!地址」即可。
-    let active = prev
-    try {
-        if (prev && wb.Sheets.Item(prev)) {
-            wb.Sheets.Item(prev).Activate()
-            active = sheetName(wb.ActiveSheet)
-        }
-    } catch { /* 激活失败不影响建表结果 */ }
-
-    return { name: created, activeSheet: active, activated: active === created }
+        return { name: created, activeSheet: active, activated: active === created }
+    }, { recalc: false })
 }
 
 
-/** 删除工作表（至少保留一个）。 */
+/** 删除工作表（至少保留一个；关闭自动重算避免公式大工作簿删表卡死）。 */
 export function deleteSheet(name, wbOverride) {
     const wb = wbOverride || workbook()
     if (!wb) throw new Error('当前没有打开的表格文档')
@@ -2266,7 +2380,7 @@ export function deleteSheet(name, wbOverride) {
     if (!alertsOff) {
         if (typeof setTimeout === 'function') {
             setTimeout(() => {
-                try { ws.Delete() } catch { /* 用户点了取消就算了 */ }
+                try { withCalcOff(() => ws.Delete(), { recalc: false }) } catch { /* 用户点了取消就算了 */ }
             }, 50)
             return {
                 deleted: name,
@@ -2274,12 +2388,12 @@ export function deleteSheet(name, wbOverride) {
                 note: 'WPS 会弹「确认删除」对话框阻塞界面，已先返回结果；请在弹出的框上点确定完成删除。'
             }
         }
-        ws.Delete()
+        withCalcOff(() => ws.Delete(), { recalc: false })
         return { deleted: name, deferred: false }
     }
 
     try {
-        ws.Delete()
+        withCalcOff(() => ws.Delete(), { recalc: false })
     } finally {
         if (prevAlerts !== undefined) {
             try { A.DisplayAlerts = prevAlerts } catch { /* ignore */ }
@@ -2316,7 +2430,7 @@ export function recalculate(full = false) {
 
 
 /** WPS 常量：排序方向、删除/插入位移、粘贴类型。 */
-export const XL = {
+const XL = {
     ascending: 1,
     descending: 2,
     headerYes: 1,
@@ -2330,795 +2444,6 @@ export const XL = {
 
 
 /**
- * 破坏性操作前的自动快照。
- *
- * 真机上在 4986 行的表上直接排序，公式被固化、原行序丢失，而回报里只有
- * 一句 formulasFrozen —— 事后提示没有意义，动手前必须留可还原的副本。
- * 做法：原生 Copy 到 `_备份_<表名>_<月日-时分秒>`（快，且保留公式与格式）；
- * 每表最多 3 份，删不掉就留着，绝不弹对话框卡住请求。
- */
-/** 备份前缀 BACKUP_PREFIX 由 base.js 提供。 */
-
-
-/** 每张源表保留几份快照。 */
-export const BACKUP_KEEP = 3
-
-
-/** 生成快照表名（≤31 字符，去掉工作表名非法字符）。 */
-/**
- * 本会话内已经发出去的备份名。
- *
- * 只比对「当前存在的表」不够：prune 删掉旧备份后，腾出的名字会在同一秒内
- * 被新备份复用 —— 用户按第 1 次回执里的名字去恢复，拿到的是第 5 次的内容。
- * 发过的名字不再发第二次，回执就始终指向它当时代表的那张表。
- */
-export const ISSUED_BACKUPS = new Set()
-
-
-export function backupNameFor(sourceName, names) {
-    const d = new Date()
-    const p = (n) => String(n).padStart(2, '0')
-    const stamp = `${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`
-    const base = `${BACKUP_PREFIX}${sourceName}_${stamp}`
-        .replace(/[\\/:*?"<>|[\]]/g, '_')
-        .slice(0, 31)
-    let name = base
-    let i = 2
-    while (names.includes(name) || ISSUED_BACKUPS.has(name)) {
-        const suffix = `_${i++}`
-        if (i > 500) break
-        name = `${base.slice(0, 31 - suffix.length)}${suffix}`
-    }
-    ISSUED_BACKUPS.add(name)
-    return name
-}
-
-
-/**
- * 静默删除旧快照。
- *
- * 删除工作表在 WPS 上会弹模态框并阻塞 JS 线程，所以只在能关掉提示时做；
- * 关不掉就直接放弃清理 —— 宁可多几张备份表，也不能让一次排序卡死。
- */
-export function pruneBackups(wb, sourceName) {
-    let names = []
-    try {
-        names = sheetNames(wb).filter((n) => n.startsWith(`${BACKUP_PREFIX}${sourceName}_`)).sort()
-    } catch { return 0 }
-    if (names.length < BACKUP_KEEP) return 0
-
-    const A = app()
-    let prev
-    let ok = false
-    try {
-        prev = A.DisplayAlerts
-        A.DisplayAlerts = false
-        ok = A.DisplayAlerts === false
-    } catch { ok = false }
-    if (!ok) return 0
-
-    let removed = 0
-    try {
-        for (const n of names.slice(0, Math.max(0, names.length - BACKUP_KEEP + 1))) {
-            try { wb.Sheets.Item(n).Delete(); removed++ } catch { /* 受保护就留着 */ }
-        }
-    } finally {
-        try { A.DisplayAlerts = prev === undefined ? true : prev } catch { /* ignore */ }
-    }
-    return removed
-}
-
-
-/**
- * 给一块区域留快照。
- *
- * @param {object} ws 源工作表
- * @param {object} b 边界 { row1, col1, row2, col2, rows, cols }
- * @returns {{sheet:string,address:string,rows:number,cols:number,cells:number}}
- */
-export function snapshotRange(ws, b) {
-    /* 备份表必须建在「被备份的表」所在簿，不能建到碰巧活动的那本 */
-    const wb = bookOfSheet(ws)
-    if (!wb) throw codedError('ENOWB', '当前没有打开的表格文档')
-    const src = sheetName(ws)
-    /*
-     * 先定名字，再清理旧备份。
-     *
-     * 反过来做过：prune 先删掉一张，腾出的名字在同秒内立刻被新备份复用，
-     * 于是「第 1 次回执里的备份名」在创建第 4 次后指向了新内容 ——
-     * 用户照着早先的回执去恢复，拿到的是更晚的版本。
-     */
-    const name = backupNameFor(src, (() => { try { return sheetNames(wb) } catch { return [] } })())
-    pruneBackups(wb, src)
-
-    /*
-     * 建备份表会把新表设为活动表（WPS / Excel 都是这个行为）。
-     * 不还原活动表的话，紧接着任何「不带表名」的读写都会落到备份表上 ——
-     * e2e 里就表现为「排序完读 G1:H4 全是 null」，其实数据好好的，
-     * 只是活动表被悄悄换成了 _备份_*。
-     */
-    const A = app()
-    let prevActive = null
-    try { prevActive = A.ActiveSheet } catch { prevActive = null }
-    const restoreActive = () => {
-        try {
-            if (prevActive && sheetName(prevActive) !== name) prevActive.Activate()
-        } catch { /* 还原失败不影响操作本身 */ }
-    }
-
-    let bk = null
-    let copied = false
-    try {
-        bk = wb.Sheets.Add(null, wb.Sheets.Item(wb.Sheets.Count))
-        if (!bk) throw new Error('新建工作表返回空')
-        bk.Name = name
-
-        const srcRange = ws.Range(boxAddr(b))
-        /*
-         * 备份**落在同一个绝对地址**（源 B2:F30 → 备份表 B2:F30）。
-         *
-         * 以前一律搬到 A1。这看着更整齐，却踩了复制粘贴的底层规则：
-         * `Range.Copy` 会**按位移调整相对引用** —— 源 C2 的 `=B2-100` 复制到
-         * 备份 C1 就变成 `=B1-100`。于是「备份里的公式」和原公式不是同一条，
-         * 再复制回原地址又偏一次，还原出来的数就是错的。
-         * 同地址复制位移为 0，相对引用一个字都不动，备份才真的「原样」。
-         */
-        const dstRange = (b.rows === 1 && b.cols === 1)
-            ? bk.Range(cellRef(b.row1, b.col1))
-            : bk.Range(boxAddr(b))
-
-        try {
-            // 原生复制：几千行一次调用完成，公式与格式都保留
-            srcRange.Copy(dstRange)
-            copied = true
-        } catch {
-            const vals = readMatrix(ws, srcRange, b, 'value', b.rows)
-            dstRange.Value2 = (b.rows === 1 && b.cols === 1) ? vals[0][0] : vals
-            copied = true
-        }
-        try { A.CutCopyMode = false } catch { /* 部分版本没有这个属性 */ }
-    } catch (e) {
-        try { if (bk) bk.Delete() } catch { /* ignore */ }
-        restoreActive()
-        throw codedError('EBACKUP', `建立备份失败：${String(e?.message || e)}`, {
-            hint: '该表可能受保护，或工作簿已到工作表数量上限。' +
-                '确认源数据另有备份后可传 backup:false 跳过（不建议）。'
-        })
-    }
-
-    if (!copied) {
-        try { bk.Delete() } catch { /* ignore */ }
-        restoreActive()
-        throw codedError('EBACKUP', '备份写入失败，已中止操作以保护原数据。', {
-            hint: '可传 backup:false 明确跳过备份（不建议）。'
-        })
-    }
-
-    restoreActive()
-    /*
-     * 备份会一直留在簿里。
-     *
-     * `_备份_数学_1207-185318` 这类表是免死金牌，但也让表清单越来越长：
-     * 用户看不见它什么时候该清，工具也从没提过。攒到 2 张以上就在每次备份的
-     * 回执里带一句 —— 不提就等于让用户的工作簿慢慢变成垃圾场。
-     */
-    let backupTotal = 0
-    try { backupTotal = splitBackups(sheetNames(wb)).backups.length } catch { backupTotal = 0 }
-    /*
-     * 登记「这张备份是哪张表的哪一块」。
-     * 备份表里的数据永远从 A1 开始，位置信息只能记在这里 ——
-     * 没有它，restore_backup 就只能要求用户背出原地址。
-     */
-    recordBackupMeta({ sheet: name, sourceSheet: src, address: boxAddr(b), rows: b.rows, cols: b.cols, layout: 'same' })
-    return {
-        /* sheet 是备份表名；sourceSheet 才是被备份的原表 */
-        sheet: name,
-        ...(bookLabel(wb) ? { book: bookLabel(wb) } : {}),
-        sourceSheet: src,
-        address: boxAddr(b),
-        /* 备份里的数据就在同地址（旧版本备份从 A1 起，restore 两种都认） */
-        layout: 'same',
-        /* 原区域地址：备份表自己看不出这块是从哪来的，回执里带上才还原得回去 */
-        originAddress: `${src}!${boxAddr(b)}`,
-        rows: b.rows,
-        cols: b.cols,
-        cells: b.rows * b.cols,
-        /*
-         * 有备份就提一次。
-         * 以前要攒到 2 张才提：只写坏过一次的簿永远等不到提醒，
-         * 而 _备份_数学_1207-185318 这种表会一直留在标签栏里。
-         */
-        ...(backupTotal >= 1 ? {
-            backupSheets: backupTotal,
-            backupTip: `这本簿已有 ${backupTotal} 张 _备份_*；确认结果无误后用 cleanup_backups({keep:1}) 清掉旧的` +
-                '（默认 dryRun 只预览，传 dryRun:false 才删）。'
-        } : {})
-    }
-}
-
-
-/**
- * 按开关决定是否备份，并统一成回报字段。
- *
- * @param {object} ws
- * @param {object} b
- * @param {object} opt 工具参数（backup=false 时跳过）
- * @param {string} action 供提示文案使用
- */
-export function maybeBackup(ws, b, opt = {}, action = '该操作') {
-    if (opt.backup === false) {
-        return {
-            skip: true,
-            fields: {
-                backupSkipped: true,
-                backupNote: `已按 backup:false 跳过备份 —— ${action}不可撤销，请确认确实不需要还原。`
-            }
-        }
-    }
-    /*
-     * 目标区本来就是空的，不必备份。
-     * 往空白区写 200 行也建一张 _备份_ 表的话，簿里会堆出一串空备份表：
-     * 既占标签页，又让 cleanup_backups 的「保留几份」失去意义 ——
-     * 备份的价值全在「里面还有旧数据」，没有旧数据就没有备份。
-     */
-    if (!boxHasContent(ws, b)) {
-        return {
-            skip: true,
-            fields: {
-                backupSkipped: true,
-                backupSkipReason: 'empty',
-                backupNote: `目标区 ${boxAddr(b)} 原本是空的，无需备份（不会覆盖任何内容）。`
-            }
-        }
-    }
-    const info = snapshotRange(ws, b)
-    return {
-        skip: false,
-        fields: {
-            backup: info,
-            backupNote: `操作前的原区域已备份到「${info.sheet}」的 ${info.address}；` +
-                `需要还原时调 restore_backup({backup:"${info.sheet}"}) 就能原样写回（每张表最多保留 3 份，` +
-                '更早的自动轮换；要回收全部备份用 cleanup_backups）。\n' +
-                '注意：备份**保留原坐标**（原区域不在 A1 时，备份表的 A1 就是空的），' +
-                '所以不要用 copy_range 把备份整块搬回去 —— 那样会整体位移、表头被空行顶掉；只用 restore_backup。'
-        }
-    }
-}
-
-
-/**
- * 抓取一块区域的「值 + 公式」快照（内存内，不建表）。
- *
- * batch 事务回滚的基础：每步动手前抓一份，失败时按相反顺序写回。
- * 只抓值与公式，不抓格式 —— 格式不参与「算错数」，且逐个属性读太贵。
- *
- * @param {string} target 区域地址
- * @returns {{sheet:string,address:string,box:object,values:Array,formulas:Array}}
- */
-export function captureCells(target, opt = {}) {
-    const { ws, r, addr, sheetName: sn, book } = range(target)
-    let b = rangeBounds(r)
-    /*
-     * 单格地址 + 二维数组写入时，write() 会自己扩区（R1 → R1:S2）。
-     * 抓快照必须用扩区后的真实范围，否则回滚只还原左上角，
-     * 右边和下边留在表上 —— 这是最像「回滚成功」的假成功。
-     */
-    const rows = Number(opt.rows) > 0 ? Math.floor(opt.rows) : 0
-    const cols = Number(opt.cols) > 0 ? Math.floor(opt.cols) : 0
-    if ((rows > 1 || cols > 1) && b.rows === 1 && b.cols === 1) {
-        b = {
-            ...b,
-            row2: b.row1 + rows - 1,
-            col2: b.col1 + cols - 1,
-            rows,
-            cols
-        }
-    }
-    return {
-        sheet: sn,
-        ...(book ? { book } : {}),
-        address: addr,
-        box: { ...b },
-        values: readMatrix(ws, r, b, 'value', b.rows),
-        formulas: readMatrix(ws, r, b, 'formula', b.rows)
-    }
-}
-
-
-/**
- * 把 captureCells 的快照写回原处。
- * 先整块写值（公式格写 null，等于清掉），再按「连续公式段」补回公式：
- * 逐格写公式在几千格时是几千次跨进程调用，按段通常每列一次就够。
- */
-export function restoreCells(cap) {
-    if (!cap || !cap.box) throw codedError('EARGS', '回滚快照无效')
-    /*
-     * 按快照里记的簿定位：跨簿写入的回滚必须回到原来那本簿。
-     * 用 sheet(cap.sheet) 会在活动簿里找同名表 —— 同名表很常见，
-     * 于是「回滚」把另一本簿的同名表改了，源表一点没动。
-     */
-    const ws = cap.book ? sheetIn(bookByName(cap.book), cap.sheet) : sheet(cap.sheet)
-    const b = cap.box
-    const valueMatrix = []
-    const runs = []
-    for (let i = 0; i < b.rows; i++) {
-        const row = []
-        let run = null
-        for (let j = 0; j < b.cols; j++) {
-            const f = (cap.formulas[i] || [])[j]
-            const v = (cap.values[i] || [])[j]
-            /*
-             * 只有「真公式」才按公式还原。
-             * 文本格式下被存成文本的公式，Formula 和 Value2 读回来是同一串 ——
-             * 当成公式写回去会把它变成会计算的真公式，等于回滚改变了原始语义。
-             */
-            const realFormula = typeof f === 'string' && f.startsWith('=') && String(v ?? '') !== f
-            if (realFormula) {
-                row.push(null)
-                if (!run) {
-                    run = { row: i, start: j, vals: [] }
-                    runs.push(run)
-                }
-                run.vals.push(f)
-            } else {
-                row.push(v === undefined ? null : v)
-                run = null
-            }
-        }
-        valueMatrix.push(row)
-    }
-
-    const single = b.rows === 1 && b.cols === 1
-    const area = single
-        ? ws.Range(cellRef(b.row1, b.col1))
-        : ws.Range(`${cellRef(b.row1, b.col1)}:${cellRef(b.row2, b.col2)}`)
-    area.Value2 = single ? valueMatrix[0][0] : valueMatrix
-
-    let formulas = 0
-    for (const run of runs) {
-        const rowNum = b.row1 + run.row
-        const c1 = b.col1 + run.start
-        const c2 = c1 + run.vals.length - 1
-        const addr2 = run.vals.length === 1
-            ? cellRef(rowNum, c1)
-            : `${cellRef(rowNum, c1)}:${cellRef(rowNum, c2)}`
-        ws.Range(addr2).Formula = run.vals.length === 1 ? run.vals[0] : [run.vals]
-        formulas += run.vals.length
-    }
-    try { app().Calculate() } catch { /* 重算失败不影响回滚结果 */ }
-    return { restored: b.rows * b.cols, formulas }
-}
-
-
-/** 从备份表名还原源表名：`_备份_Sheet1_1206-185937` → `Sheet1`。 */
-export function backupSourceOf(name) {
-    return String(name || '')
-        .replace(new RegExp(`^${BACKUP_PREFIX}`), '')
-        .replace(/_\d{4}-\d{6}(?:_\d+)?$/, '')
-}
-
-
-/**
- * 列出 / 清理备份表。
- * 备份自动生成又不能删，排几次序工作簿里就全是 `_备份_*`，必须有清理口子。
- * @param {number} [opt.keep] 每张源表保留最新几份，默认 1
- * @param {boolean} [opt.dryRun] 只列出不删除（默认 true）
- */
-export function cleanupBackups(opt = {}) {
-    const wb = workbook()
-    if (!wb) throw codedError('ENOWB', '当前没有打开的表格文档')
-    const keep = Number.isFinite(opt.keep) && opt.keep >= 0 ? Math.floor(opt.keep) : 1
-    const dryRun = opt.dryRun === undefined ? true : !!opt.dryRun
-    const only = opt.sheet ? String(opt.sheet) : null
-
-    let names = []
-    try {
-        names = sheetNames(wb).filter((n) => String(n).startsWith(BACKUP_PREFIX))
-    } catch { names = [] }
-
-    const groups = new Map()
-    for (const n of names) {
-        const src = backupSourceOf(n)
-        if (only && src !== only) continue
-        if (!groups.has(src)) groups.set(src, [])
-        groups.get(src).push(n)
-    }
-
-    const kept = []
-    const victims = []
-    for (const [src, list] of groups) {
-        // 表名里的时间戳是 MMDD-HHMMSS，同一年内字典序即时间序
-        const sorted = list.slice().sort()
-        // keep=0 是「全删」：slice(-0) 会返回整段，必须单独处理，否则一张都删不掉
-        const keepList = keep > 0 ? sorted.slice(-keep) : []
-        kept.push(...keepList)
-        victims.push(...sorted.slice(0, Math.max(0, sorted.length - keep)))
-    }
-
-    let deleted = []
-    let blocked = false
-    if (!dryRun && victims.length) {
-        const A = app()
-        let prev
-        let canSilent = false
-        try {
-            prev = A.DisplayAlerts
-            A.DisplayAlerts = false
-            canSilent = A.DisplayAlerts === false
-        } catch { canSilent = false }
-        if (!canSilent) {
-            // 关不掉确认框就绝不删：删表会弹模态框并把 JS 线程卡死
-            blocked = true
-        } else {
-            try {
-                for (const n of victims) {
-                    try { wb.Sheets.Item(n).Delete(); deleted.push(n) } catch { /* 受保护就跳过 */ }
-                }
-            } finally {
-                try { A.DisplayAlerts = prev === undefined ? true : prev } catch { /* ignore */ }
-            }
-        }
-    }
-
-    return {
-        scanned: names.length,
-        dryRun,
-        keep,
-        ...(only ? { sheet: only } : {}),
-        kept,
-        ...(dryRun
-            ? { wouldDelete: victims }
-            : { deleted, ...(blocked ? { blocked: true, blockedNote: '无法静默删表（DisplayAlerts 关不掉），未删除任何表；请手动删除' } : {}) }),
-        ...(victims.length || kept.length
-            ? { note: `备份表共 ${names.length} 张，每张源表保留最新 ${keep} 份` }
-            : { note: '没有发现 _备份_* 工作表' })
-    }
-}
-
-
-/** 备份登记簿：备份表名 → 原表/原地址/形状。localStorage 一份，内存一份兜底。 */
-export const BACKUP_META_KEY = 'sheet_agent_backups_v1'
-
-export let backupMetaMem = null
-
-
-export function backupMetaStore() {
-    try {
-        if (typeof window !== 'undefined' && window.localStorage) return window.localStorage
-    } catch { /* 取不到就只用内存 */ }
-    return null
-}
-
-
-export function loadBackupMeta() {
-    if (backupMetaMem) return backupMetaMem
-    let parsed = null
-    const ls = backupMetaStore()
-    if (ls) {
-        try { parsed = JSON.parse(ls.getItem(BACKUP_META_KEY) || 'null') } catch { parsed = null }
-    }
-    backupMetaMem = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {}
-    return backupMetaMem
-}
-
-
-export function saveBackupMeta() {
-    const ls = backupMetaStore()
-    if (!ls || !backupMetaMem) return false
-    try {
-        /*
-         * 只留最近 60 条：备份表本身每张源表最多 3 份，
-         * 登记簿不清理的话，改过一百次的工作簿会把这个键撑爆，
-         * 而写入失败被 catch 吞掉后，还原就悄悄退化成「请传 to」。
-         */
-        const keys = Object.keys(backupMetaMem)
-        if (keys.length > 60) {
-            const sorted = keys.sort((a, b) => (backupMetaMem[a].at || 0) - (backupMetaMem[b].at || 0))
-            for (const k of sorted.slice(0, keys.length - 60)) delete backupMetaMem[k]
-        }
-        ls.setItem(BACKUP_META_KEY, JSON.stringify(backupMetaMem))
-        return true
-    } catch { return false }
-}
-
-
-export function recordBackupMeta(rec) {
-    if (!rec || !rec.sheet) return
-    const m = loadBackupMeta()
-    m[rec.sheet] = {
-        sourceSheet: rec.sourceSheet,
-        address: rec.address,
-        rows: rec.rows,
-        cols: rec.cols,
-        layout: rec.layout || 'same',
-        at: Date.now()
-    }
-    saveBackupMeta()
-}
-
-
-export function backupMetaOf(name) {
-    const m = loadBackupMeta()
-    return m[String(name || '')] || null
-}
-
-
-/**
- * 把一份备份原样写回原区域。
- *
- * @param {object} opt
- * @param {string} [opt.backup] 备份表名；省略则按 sheet 取最新一份，两者都给不出就问
- * @param {string} [opt.sheet] 源表名（备份表名里也解析得出来）
- * @param {string} [opt.to] 还原到哪；省略时用登记簿里的原地址
- * @returns {object}
- */
-export function restoreBackup(opt = {}) {
-    const wb = bookByName(opt.book) || workbook()
-    if (!wb) throw codedError('ENOWB', '当前没有打开的表格文档')
-
-    /*
-     * 先验表存在。
-     * 只报「没有 _备份_*」会把「表名打错」和「真的没备份」混成一句话 ——
-     * 前者该改地址，后者该换个思路，两件事不能用同一条建议。
-     */
-    if (opt.sheet) {
-        let all = []
-        try { all = sheetNames(wb) } catch { all = [] }
-        if (all.length && !all.includes(String(opt.sheet))) {
-            throw codedError('ENOSHEET', `工作表不存在：「${opt.sheet}」`, {
-                hint: `该簿有：${sheetListText(all, 12)}。若要还原某张备份，也可以直接传 backup:"_备份_…"（表名要一字不差）。`
-            })
-        }
-    }
-
-    let names = []
-    try { names = sheetNames(wb).filter((n) => String(n).startsWith(BACKUP_PREFIX)) } catch { names = [] }
-    if (!names.length) {
-        throw codedError('ENOBACKUP', '这本簿里没有 _备份_* 工作表，没有可还原的东西', {
-            hint: '备份只在写入类工具带 backup:true 时生成。若数据已被改动而没备份，只能按你的说明重写。'
-        })
-    }
-
-    const describe = (n) => {
-        const meta = backupMetaOf(n)
-        return {
-            backup: n,
-            sourceSheet: meta ? meta.sourceSheet : backupSourceOf(n),
-            ...(meta ? { address: meta.address, rows: meta.rows, cols: meta.cols } : {}),
-            ...(meta ? { atText: new Date(meta.at).toISOString().slice(5, 16).replace('T', ' ') } : {})
-        }
-    }
-
-    let name = opt.backup == null || opt.backup === '' ? null : String(opt.backup).trim()
-    if (name && !names.includes(name)) {
-        throw codedError('ENOBACKUP', `找不到备份表「${name}」`, {
-            hint: `现有备份：${names.slice(-5).join('、')}。名字要一字不差（含时间戳）。`
-        })
-    }
-    if (!name) {
-        const src = opt.sheet ? String(opt.sheet) : null
-        const pool = src ? names.filter((n) => backupSourceOf(n) === src) : names
-        if (!pool.length) {
-            const owners = [...new Set(names.map((n) => backupSourceOf(n)))]
-            throw codedError('ENOBACKUP', `「${src}」没有备份表`, {
-                hint: `有备份的是：${owners.join('、')}。`
-            })
-        }
-        if (!src && pool.length > 1) {
-            /* 多张备份时不猜：还原错表比不还原更糟 */
-            return {
-                needChoice: true,
-                backups: pool.slice().sort().reverse().slice(0, 6).map(describe),
-                note: '这本簿有多份备份，请指明 backup（备份表名）或 sheet（源表名，取最新一份）。'
-            }
-        }
-        name = pool.slice().sort().pop()
-    }
-
-    const meta = backupMetaOf(name)
-    const srcSheet = meta ? meta.sourceSheet : backupSourceOf(name)
-    const toExplicit = opt.to != null && String(opt.to).trim() !== ''
-    const to = toExplicit ? String(opt.to).trim() : (meta ? `${srcSheet}!${meta.address}` : null)
-    if (!to) {
-        throw codedError('EARGS', `「${name}」没有登记原区域地址（可能是上一次会话留下的备份）`, {
-            hint: `请显式传 to:"${srcSheet}!原区域地址"，例如 to:"${srcSheet}!B2:F30"。` +
-                '备份表里只有数据本身，位置信息在会话登记簿里。'
-        })
-    }
-
-    const bk = wb.Sheets.Item(name)
-    /* 备份表的数据固定从 A1 开始；形状优先用登记簿（UsedRange 会漏掉纯公式算空的格子） */
-    let sRows = meta && meta.rows > 0 ? meta.rows : 0
-    let sCols = meta && meta.cols > 0 ? meta.cols : 0
-    if (!sRows || !sCols) {
-        try {
-            const ur = bk.UsedRange
-            sRows = ur.Rows.Count
-            sCols = ur.Columns.Count
-        } catch { /* 读不到就下面报错 */ }
-    }
-    if (!sRows || !sCols) {
-        throw codedError('EBACKUP', `读不出备份「${name}」的范围`, {
-            hint: '这张备份表可能是空的或被改过；也可以直接用 read_range 看看它有什么。'
-        })
-    }
-
-    const t = range(to)
-    const tb = rangeBounds(t.r)
-    if (tb.rows !== sRows || tb.cols !== sCols) {
-        throw codedError('ERANGE',
-            `还原尺寸对不上：备份「${name}」是 ${sRows} 行 × ${sCols} 列，目标 ${to} 是 ${tb.rows} 行 × ${tb.cols} 列`, {
-            hint: `把 to 写成 ${srcSheet}!${cellRef(tb.row1, tb.col1)}:${cellRef(tb.row1 + sRows - 1, tb.col1 + sCols - 1)}，` +
-                '或者确认这次要还原的是不是另一份备份。'
-        })
-    }
-
-    /*
-     * 备份里数据的摆法有两种：
-     *   · 同地址（新版：源 B2:F30 → 备份表 B2:F30，相对引用零位移）
-     *   · 从 A1 起（旧版：源 B2:F30 → 备份表 A1:E29）
-     * 先看同地址有没有内容，没有再退回 A1。
-     * 直接读 A1 是危险的：旧版备份读 A1 正常，新版的 A1 是空的 ——
-     * 拿空值去写目标区，等于用空白把用户的数据抹掉。
-     */
-    const sameAddr = (sRows === 1 && sCols === 1) ? cellRef(tb.row1, tb.col1) : boxAddr(tb)
-    const a1Addr = (sRows === 1 && sCols === 1) ? 'A1' : `A1:${cellRef(sRows, sCols)}`
-    const dstRange = t.ws.Range(t.addr)
-    const nonBlankCount = (m) => (m || []).reduce(
-        (n, row) => n + (row || []).filter((v) => !isBlankValue(v)).length, 0
-    )
-    let srcAddr = sameAddr
-    let srcBox = { ...tb }
-    let layoutUsed = (meta && meta.layout) || 'same'
-    let after = null
-    try { after = readMatrix(bk, bk.Range(sameAddr), srcBox, 'value', sRows) } catch { after = null }
-    if (!after || nonBlankCount(after) === 0) {
-        const a1Box = { row1: 1, col1: 1, row2: sRows, col2: sCols, rows: sRows, cols: sCols }
-        let a1Vals = null
-        try { a1Vals = readMatrix(bk, bk.Range(a1Addr), a1Box, 'value', sRows) } catch { a1Vals = null }
-        if (a1Vals && nonBlankCount(a1Vals) > 0) {
-            srcAddr = a1Addr
-            srcBox = a1Box
-            after = a1Vals
-            layoutUsed = 'a1'
-        }
-    }
-    const srcRange = bk.Range(srcAddr)
-    /* 公式原文：还原后要按「公式是否一字不差」核对，不能拿算出来的值比公式 */
-    let srcForms = null
-    try { srcForms = readMatrix(bk, srcRange, srcBox, 'formula', sRows) } catch { srcForms = null }
-
-    /* 还原前的现状：还原之后要能说出「刚才那几格被改回去了」 */
-    let before = null
-    try { before = readMatrix(t.ws, dstRange, tb, 'value', tb.rows) } catch { before = null }
-
-    let copied = false
-    let copyError = null
-    try {
-        srcRange.Copy(dstRange)
-        copied = true
-    } catch (e) {
-        copyError = String(e?.message || e)
-    }
-    try { app().CutCopyMode = false } catch { /* 部分版本没有这个属性 */ }
-    if (!copied) {
-        throw codedError('EBACKUP', `还原失败：${copyError}`, {
-            hint: '目标区域可能被保护、或与合并单元格冲突。先用 read_format 看目标区有没有合并。'
-        })
-    }
-
-    /* 回读核对：复制成功不等于写对了 */
-    let verified = null
-    try {
-        const got = readMatrix(t.ws, dstRange, tb, 'value', tb.rows)
-        let gotF = null
-        try { gotF = readMatrix(t.ws, dstRange, tb, 'formula', tb.rows) } catch { gotF = null }
-        let diff = 0
-        let formulaChecked = 0
-        const samples = []
-        for (let i = 0; i < sRows; i++) {
-            for (let j = 0; j < sCols; j++) {
-                const ef = srcForms && srcForms[i] ? srcForms[i][j] : null
-                const isFormula = typeof ef === 'string' && ef.trimStart().startsWith('=')
-                let same
-                let expected
-                let actual
-                if (isFormula && gotF) {
-                    formulaChecked++
-                    expected = ef
-                    actual = gotF[i] ? gotF[i][j] : null
-                    same = String(expected).replace(/\s+/g, '') === String(actual ?? '').replace(/\s+/g, '')
-                } else {
-                    expected = after && after[i] ? after[i][j] : null
-                    actual = got[i] ? got[i][j] : null
-                    same = (typeof expected === 'number' || typeof actual === 'number')
-                        ? Number(expected) === Number(actual)
-                        : String(expected ?? '').trim() === String(actual ?? '').trim()
-                }
-                if (!same && diff < 5) {
-                    samples.push({ cell: cellRef(tb.row1 + i, tb.col1 + j), expected: expected ?? null, actual: actual ?? null })
-                }
-                if (!same) diff++
-            }
-        }
-        verified = {
-            ok: diff === 0,
-            checked: sRows * sCols,
-            ...(formulaChecked ? { formulaChecked } : {}),
-            ...(diff ? {
-                mismatches: diff,
-                samples,
-                note: '备份里的内容和还原后读回来的不一致。公式格比的是公式原文（不是算出来的值），' +
-                    '所以出现差异说明复制过程改了引用，请手工核对 samples 这几格。'
-            } : {})
-        }
-    } catch { verified = null }
-
-    /* 还原前被改动的格数：只做统计，不阻断 */
-    let changedBack = 0
-    if (before && after) {
-        let beforeF = null
-        try { beforeF = readMatrix(t.ws, dstRange, tb, 'formula', tb.rows) } catch { beforeF = null }
-        for (let i = 0; i < sRows; i++) {
-            for (let j = 0; j < sCols; j++) {
-                /* 公式格按公式原文比：算出来的值可能还没重算，拿值比会虚报「全变了」 */
-                const bf = beforeF && beforeF[i] ? beforeF[i][j] : null
-                const af = srcForms && srcForms[i] ? srcForms[i][j] : null
-                const bIsF = typeof bf === 'string' && bf.trimStart().startsWith('=')
-                const aIsF = typeof af === 'string' && af.trimStart().startsWith('=')
-                const b0 = bIsF ? bf : (before[i] ? before[i][j] : null)
-                const a0 = aIsF ? af : (after[i] ? after[i][j] : null)
-                const same = (typeof b0 === 'number' || typeof a0 === 'number')
-                    ? Number(b0) === Number(a0)
-                    : String(b0 ?? '').trim() === String(a0 ?? '').trim()
-                if (!same) changedBack++
-            }
-        }
-    }
-
-    return {
-        restored: { sheet: t.sheetName, address: to, rows: sRows, cols: sCols, cells: sRows * sCols },
-        from: { backup: name, address: srcAddr, layout: layoutUsed },
-        ...(changedBack ? { changedBack, changedBackNote: `${changedBack} 格与备份不同，已改回备份里的值` } : { changedBack: 0, changedBackNote: '目标区与备份本来就一致，这次还原没有实际改动' }),
-        ...(verified ? { verify: verified } : {}),
-        ...(toExplicit ? {} : { addressFrom: 'registry' }),
-        ...(layoutUsed === 'a1' ? {
-            layoutNote: '这份备份是「从 A1 起」的旧版摆法，还原到别的地址时公式里的相对引用会被 WPS 按位移调整 —— ' +
-                '还原后请用 read_range({formula:true}) 核对公式。'
-        } : {}),
-        note: `已把「${name}」的 ${srcAddr} 写回 ${to}。备份表仍在，确认无误后用 cleanup_backups({keep:0,dryRun:false}) 清掉。`
-    }
-}
-
-
-/**
- * 判断一块区域里有没有内容（用于决定「目标区要不要先备份」）。
- * 读不到时按「有内容」处理 —— 多备份一次远好过覆盖掉别人的数据。
- */
-export function boxHasContent(ws, b) {
-    try {
-        const rg = ws.Range(boxAddr(b))
-        const vals = readMatrix(ws, rg, b, 'value', b.rows)
-        for (const row of vals) {
-            for (const v of row) {
-                if (!isBlankValue(v)) return true
-            }
-        }
-        // 未重算或纯公式格的 Value2 可能为空，需同时检查公式文本，避免跳过备份
-        const fvals = readMatrix(ws, rg, b, 'formula', b.rows)
-        for (const row of fvals) {
-            for (const v of row) {
-                if (!isBlankValue(v)) return true
-            }
-        }
-        return false
-    } catch {
-        return true
-    }
-}
-
-
-/**
  * 把排序键规范化为工作表绝对列号。
  *
  * 接受三种写法，模型不用记约定：
@@ -3126,28 +2451,23 @@ export function boxHasContent(ws, b) {
  *   - 字母 "B"：工作表绝对列
  *   - 字符串 "2"：同数字
  */
-export function resolveSortColumn(b, spec, ws, header) {
+function resolveSortColumn(b, spec, ws, header) {
     if (spec === undefined || spec === null || spec === '') return b.col1
     if (typeof spec === 'number' && Number.isFinite(spec)) return b.col1 + Math.max(0, spec - 1)
 
     const s = String(spec).trim()
-    if (/^[A-Za-z]+$/.test(s)) return colToNum(s.toUpperCase())
-    if (/^\d+$/.test(s)) return b.col1 + Number(s) - 1
-    /*
-     * 再认「表头名」。
-     * `column:"人数"` 是最自然的写法（用户和模型都这么说），以前直接报
-     * 「可用 1、2 或 B、C」—— 于是要先读一遍表头、数出是第几列，白花一轮。
-     * header:false 时不猜（首行本身是数据，同名字段可能是值）。
-     */
+    // 优先匹配表头名，防止 GPA / ID / NO 等短字母表头被误解析为列字母
     if (header && ws) {
         try {
             const hb = { row1: b.row1, col1: b.col1, row2: b.row1, col2: b.col2, rows: 1, cols: b.cols }
             const hr = (readMatrix(ws, ws.Range(`${cellRef(b.row1, b.col1)}:${cellRef(b.row1, b.col2)}`), hb, 'value', 1)[0] || [])
             const idx = hr.findIndex((h) => String(h === null || h === undefined ? '' : h).trim() === s)
             if (idx >= 0) return b.col1 + idx
-        } catch { /* 读不到表头就按错误处理 */ }
+        } catch { /* 读不到表头就继续按列字母/序号解析 */ }
     }
-    throw new Error(`无法识别的排序列：${spec}（可用表头名如「人数」，或 1、2、B）`)
+    if (/^[A-Za-z]+$/.test(s)) return colToNum(s.toUpperCase())
+    if (/^\d+$/.test(s)) return b.col1 + Number(s) - 1
+    throw codedError('EARGS', `无法识别的排序列：${spec}`, { hint: '可用表头名（如「人数」）、区域内列序号（1、2）或列字母（如 B）。' })
 }
 
 
@@ -3185,7 +2505,7 @@ export function sortRange(target, opt = {}) {
     if (!specs.length) {
         const col = opt.column ?? opt.by ?? opt.col
         if (col === undefined) {
-            throw codedError('EARGS', '排序需要指定列表头：column="C" 或 keys=[{column:3,order:"desc"}]')
+            throw codedError('EARGS', '排序需要指定列表头：column="C" 或 keys=[{column:3,order:"desc"}]', { hint: '支持列字母（"C"）、表头名或 1-based 列序号。' })
         }
         specs = [{ column: col, order: opt.order, tieBreak: opt.tieBreak }]
     }
@@ -3280,9 +2600,11 @@ export function sortRange(target, opt = {}) {
             }
             const na = asNum(va)
             const nb = asNum(vb)
-            let d
-            if (na !== null && nb !== null) d = na - nb
-            else d = String(va).localeCompare(String(vb), 'zh-Hans-CN')
+            const numA = na !== null
+            const numB = nb !== null
+            // 数值与非数值严格分区：无论升序降序，数值始终排在前面，非数值文本排在后面（严格弱序）
+            if (numA !== numB) return numA ? -1 : 1
+            const d = (numA && numB) ? na - nb : String(va).localeCompare(String(vb), 'zh-Hans-CN')
             if (d) return k.desc ? -d : d
         }
         return ia - ib
@@ -3584,6 +2906,7 @@ export function copyRange(from, to, opt = {}) {
     const dstAddr = String(dst.addr || '').trim() || 'A1'
     const dest = destSheetOf(dst, src.sheetName, !!opt.createSheet)
     const ds = dest.ws
+    assertWritable(dest.wb || (dest.book ? bookByName(dest.book) : workbook()), ds)
     const dr = ds.Range(dstAddr)
     if (!dr) throw new Error(`无法定位目标区域：${to}`)
 
@@ -3594,10 +2917,11 @@ export function copyRange(from, to, opt = {}) {
         // 目标必须按源尺寸展开再写。
         // 早期直接 dr.Value2 = matrix，而 dr 只是「左上角那一格」——
         // 4978 行 × 8 列只写进 A1 一格，调用方还以为复制成功了。
-        const target = (b.rows === 1 && b.cols === 1)
+        const isSingle = b.rows === 1 && b.cols === 1
+        const target = isSingle
             ? dr
             : ds.Range(`${cellRef(dr.Row, dr.Column)}:${cellRef(dr.Row + b.rows - 1, dr.Column + b.cols - 1)}`)
-        target.Value2 = matrix
+        target.Value2 = isSingle ? (matrix[0] ? matrix[0][0] : null) : matrix
         size = { rows: b.rows, cols: b.cols }
     } else {
         src.r.Copy(dr)
@@ -3639,118 +2963,6 @@ export function copyRange(from, to, opt = {}) {
 
 
 /**
- * 自适应行高或列宽。
- * @param {string} target 区域
- * @param {object} [opt]
- * @param {'col'|'row'|'both'} [opt.axis] 默认 col
- */
-export function autoFit(target, opt = {}) {
-    const { r, addr, sheetName: sn, book } = range(target)
-    const axis = String(opt.axis || 'col').toLowerCase()
-    if (axis.startsWith('row')) {
-        r.EntireRow.AutoFit()
-    } else if (axis === 'both' || axis === 'all') {
-        r.EntireColumn.AutoFit()
-        r.EntireRow.AutoFit()
-    } else {
-        r.EntireColumn.AutoFit()
-    }
-    return { sheet: sn, ...(book ? { book } : {}), address: addr, axis }
-}
-
-
-/**
- * 冻结窗格 / 取消冻结。
- *
- * @param {string} target "row" 冻结首行、"col" 冻结首列、"both" 两者、
- *                        "none" 取消，或具体单元格地址（如 "B2" = 冻结第 1 行与第 1 列）
- * @param {string} [sheetRef] 目标工作表名；地址里带 "表名!" 时可省略
- */
-export function freezePanes(target = 'row', sheetRef, opt = {}) {
-    const A = app()
-    const win = A.ActiveWindow
-    if (!win) throw new Error('当前窗口不可用，无法冻结窗格')
-
-    const raw = String(target ?? '').trim()
-    const low = raw.toLowerCase()
-
-    // 先解除已有冻结，再按需要设置，避免叠加出错
-    try { win.FreezePanes = false } catch { /* ignore */ }
-
-    if (!raw || low === 'none' || low === 'off' || low === '取消') {
-        try {
-            win.SplitRow = 0
-            win.SplitColumn = 0
-        } catch { /* ignore */ }
-        return { frozen: false }
-    }
-
-    let addr = raw
-    if (low === 'row' || low === '首行') addr = 'A2'
-    else if (low === 'col' || low === '首列') addr = 'B1'
-    else if (low === 'both' || low === '行列') addr = 'B2'
-    else if (!/^[A-Za-z]+\d+(?::[A-Za-z]+\d+)?$/.test(addr.trim())) {
-        throw new Error(
-            `无法识别的冻结目标：${raw}。` +
-            `可用 row（冻结首行）/ col（首列）/ both / none，或单元格地址如 B2。`
-        )
-    }
-
-    const t = parseTarget(addr, sheetRef)
-    /*
-     * 跨簿冻结：先按 book 定位，再让那张表 Activate。
-     * 冻结是窗口级属性，只能作用于前台表 —— 所以跨簿冻结必然会把视图切到那本簿。
-     * 这是必要副作用，必须在返回里说出来（否则用户以为还停在原来的文件上）。
-     */
-    const fb = opt.book ? bookByName(opt.book) : null
-    /* 必须在 Activate 之前判断：切过去之后 workbook() 就已经是目标簿了 */
-    const switchedBook = !!fb && bookKey(fb) !== bookKey(workbook())
-    /* 跨簿时必须先激活那本簿，再激活表：只 Activate 表不会把簿切到前台 */
-    if (fb) { try { fb.Activate() } catch { /* 下面统一校验 */ } }
-    const ws = fb ? sheetIn(fb, t.sheetName || sheetRef) : sheet(t.sheetName || sheetRef)
-    const wantName = sheetName(ws)
-    const targetBook = bookLabel(fb || bookOfSheet(ws))
-
-    // 冻结作用于「当前窗口显示的那张表」，所以必须先真正切过去。
-    // 早期 Activate() 失败被吞掉，结果 FreezePanes 冻在了别的表上
-    // （真机现象：冻结跑到了刚新建的 __空表对照__ 上）。
-    try { ws.Activate() } catch { /* 下面统一校验 */ }
-
-    let activeName = ''
-    try { activeName = sheetName(fb ? fb.ActiveSheet : workbook().ActiveSheet) } catch { activeName = '' }
-    if (activeName && activeName !== wantName) {
-        throw new Error(
-            `无法切换到工作表「${wantName}」（当前活动表是「${activeName}」），` +
-            `此时冻结会冻错表。请先手动切到该表，或改用「${wantName}!B2」形式指定。`
-        )
-    }
-
-    const b = rangeBounds(ws.Range(t.addr || 'A1'))
-
-    try {
-        win.SplitRow = b.row1 > 1 ? b.row1 - 1 : 0
-        win.SplitColumn = b.col1 > 1 ? b.col1 - 1 : 0
-        win.FreezePanes = true
-    } catch (err) {
-        throw new Error(`冻结窗格失败：${String(err?.message || err)}`)
-    }
-
-    return {
-        frozen: true,
-        sheet: wantName,
-        ...(targetBook ? { book: targetBook } : {}),
-        ...(switchedBook ? {
-            switchedBook: true,
-            switchedNote: `冻结需要把「${targetBook}」切到前台，当前活动簿已变成它。`
-        } : {}),
-        splitRow: win.SplitRow,
-        splitColumn: win.SplitColumn,
-        address: t.addr || 'A1'
-    }
-}
-
-
-/**
  * 查找替换。
  * 不用 Range.Replace：它只回 boolean（说不清替换了几处），还会把公式里的
  * 文本一起改掉。这里逐格只改「值」、跳过公式格，并给出精确的替换处数。
@@ -3758,7 +2970,7 @@ export function freezePanes(target = 'row', sheetRef, opt = {}) {
  */
 export function replace(target, what, to, opt = {}) {
     const needle = String(what ?? '')
-    if (!needle) throw new Error('要找的内容不能为空')
+    if (!needle) throw codedError('EARGS', '要找的内容不能为空', { hint: '请提供非空字面文本 what（删除匹配内容可将 to 设为空串）。' })
     const { ws, r, addr, sheetName: sn, book } = range(target)
     assertWritable(book ? bookByName(book) : workbook(), ws)
     const c = clipToUsed(ws, r, rangeBounds(r))
@@ -3805,79 +3017,4 @@ export function replace(target, what, to, opt = {}) {
         ...(skippedFormula ? { skippedFormula, note: `${skippedFormula} 个公式格未改动` } : {}),
         ...(c.clipped ? { clippedTo: c.clipped } : {})
     }
-}
-
-/** 边框线型（xlContinuous=1, xlDash=4, xlDot=-4118, xlDouble=-4119）。 */
-export const LINE_STYLES = { thin: 1, medium: 1, thick: 1, dash: 4, dot: -4118, double: -4119 }
-
-/** 边框粗细（xlThin=2, xlMedium=-4138, xlThick=4）。 */
-export const LINE_WEIGHTS = { thin: 2, medium: -4138, thick: 4, dash: 2, dot: 2, double: 2 }
-
-/** 条件格式样式落盘辅助。 */
-function applyCondStyle(cond, s) {
-    if (s.bgColor !== undefined) cond.Interior.Color = toBgr(s.bgColor)
-    if (s.color !== undefined) cond.Font.Color = toBgr(s.color)
-    if (s.bold !== undefined) cond.Font.Bold = !!s.bold
-}
-
-/** 条件格式比较符（xlCellValue 系列）。 */
-export const CF_OPERATORS = {
-    greater: 5, greaterthan: 5,
-    less: 6, lessthan: 6,
-    between: 1, notbetween: 2,
-    equal: 3, notequal: 4,
-    greaterequal: 7, lessequal: 8
-}
-
-/** 给区域加边框。 */
-export function applyBorder(r, spec) {
-    const s = spec === true ? {} : (spec || {})
-    const name = String(s.style || 'thin').toLowerCase()
-    const lineStyle = LINE_STYLES[name]
-    if (!lineStyle) {
-        throw new Error(`不支持的边框样式：${s.style}（可用 thin / medium / thick / dash / dot / double）`)
-    }
-    try {
-        r.Borders.LineStyle = lineStyle
-        r.Borders.Weight = LINE_WEIGHTS[name] ?? 2
-        if (s.color !== undefined) r.Borders.Color = toBgr(s.color)
-    } catch (err) {
-        throw new Error(`设置边框失败：${String(err?.message || err)}`)
-    }
-    return name
-}
-
-/** 给区域加条件格式。 */
-export function applyConditional(r, spec) {
-    if (String(spec) === 'clear') {
-        try { r.FormatConditions.Delete() } catch { /* 本来就没有 */ }
-        return 0
-    }
-    const list = Array.isArray(spec) ? spec : [spec]
-    let added = 0
-    for (const s of list) {
-        const type = String(s.type || 'greater').toLowerCase().replace(/[^a-z]/g, '')
-        if (type === 'formula' || type === 'expression') {
-            if (!s.formula) {
-                throw new Error(
-                    `条件格式 type=formula 需要 formula 字段（相对引用，如 "$G2<2.5"）。` +
-                    `作用于整行时区域写 A2:H5000、公式写 $G2<2.5（列绝对、行相对）。`
-                )
-            }
-            applyCondStyle(r.FormatConditions.Add(2, undefined, s.formula), s)
-            added++
-            continue
-        }
-        const op = CF_OPERATORS[type]
-        if (!op) {
-            throw new Error(
-                `不支持的条件类型：${s.type}。可用 greater / less / between / equal / notEqual / ` +
-                `greaterEqual / lessEqual（配 value，between 还需 value2），` +
-                `或 formula（配 formula，如 "$G2<2.5"，用于整行染色）`
-            )
-        }
-        applyCondStyle(r.FormatConditions.Add(1, op, s.value, s.value2), s)
-        added++
-    }
-    return added
 }

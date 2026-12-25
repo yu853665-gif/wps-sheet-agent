@@ -23,19 +23,22 @@ import { LOG_DIR } from './paths.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 
-/** 插件标识（需与 manifest.xml 的 Name、package.json 的 name 一致）。 */
+/** 插件标识（表格插件 + 文字插件共用同一个本地服务地址）。 */
 const PLUGIN_NAME = 'WpsSheetAgent'
+const WORD_PLUGIN_NAME = 'WpsWordAgent'
 const PLUGIN_TYPE = 'et'
 
 /** 解析参数。 */
 function parseArgs(argv) {
-    const out = { port: 8787, host: '127.0.0.1', uninstall: false, launch: false }
+    const out = { port: 8787, host: '127.0.0.1', uninstall: false, launch: false, onlyEt: false, onlyWps: false }
     for (let i = 2; i < argv.length; i++) {
         const a = argv[i]
         if (a === '--port' || a === '-p') out.port = Number(argv[++i])
         else if (a === '--host') out.host = argv[++i]
         else if (a === '--uninstall' || a === '-u') out.uninstall = true
         else if (a === '--launch' || a === '-l') out.launch = true
+        else if (a === '--only-et') out.onlyEt = true
+        else if (a === '--only-wps') out.onlyWps = true
     }
     return out
 }
@@ -73,9 +76,16 @@ if (!existsSync(jsaddonsDir)) {
  * url 指向本地服务的根路径，服务端会托管加载项的静态资源。
  * 末尾保留斜杠，WPS 拼接 "ribbon.xml" 时不会丢分隔符。
  */
+const regNodes = []
+if (!args.onlyWps) {
+    regNodes.push(`    <jspluginonline name="${PLUGIN_NAME}" type="${PLUGIN_TYPE}" url="http://${args.host}:${args.port}/" debug="" enable="enable_dev" install="null" customDomain=""/>`)
+}
+if (!args.onlyEt) {
+    regNodes.push(`    <jspluginonline name="${WORD_PLUGIN_NAME}" type="wps" url="http://${args.host}:${args.port}/" debug="" enable="enable_dev" install="null" customDomain=""/>`)
+}
 const xml = `<?xml version="1.0" encoding="UTF-8"?>
 <jsplugins>
-    <jspluginonline name="${PLUGIN_NAME}" type="${PLUGIN_TYPE}" url="http://${args.host}:${args.port}/" debug="" enable="enable_dev" install="null" customDomain=""/>
+${regNodes.join('\n')}
 </jsplugins>
 `
 

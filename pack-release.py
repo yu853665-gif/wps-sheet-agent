@@ -19,8 +19,11 @@ ROOT = Path(__file__).resolve().parent
 NAME = "wps-sheet-agent"
 
 BASE_EXCLUDE_DIRS = {"node_modules", ".pre-slim", "backup", ".git", "release", "__pycache__"}
-DEV_EXCLUDE_DIRS = {"tests", "bench", ".vscode", ".idea"}
-DEV_ROOT_FILES = {"e2e.mjs", "real.mjs", "battery.mjs", "harness.mjs", "harness-local.mjs", "harness-payroll.mjs"}
+DEV_EXCLUDE_DIRS = {"tests", "bench", "scripts", "types", ".vscode", ".idea"}
+DEV_ROOT_FILES = {"pack-release.py"}
+DEV_REL_FILES = {
+    "server/selftest.js", "server/verify.js", "server/fakewps.js"
+}
 EXCLUDE_GLOBS = ("*.pyc", ".DS_Store", "Thumbs.db")
 EXCLUDE_PATHS = {"tests/runs/raw"}
 
@@ -32,7 +35,10 @@ def skip(rel: Path, full: bool) -> bool:
         return True
     if not full and len(parts) == 1 and parts[0] in DEV_ROOT_FILES:
         return True
-    if "/".join(parts).startswith(tuple(EXCLUDE_PATHS)):
+    posix = "/".join(parts)
+    if not full and posix in DEV_REL_FILES:
+        return True
+    if posix.startswith(tuple(EXCLUDE_PATHS)):
         return True
     if rel.name in EXCLUDE_GLOBS or rel.suffix in (".pyc", ".log"):
         return True
@@ -61,8 +67,7 @@ def main():
                 continue
             files.append((p, rel))
 
-    # 换机说明放在最前面，解压后一眼能看到
-    files.sort(key=lambda x: (0 if x[1].name == "换机说明.md" else 1, str(x[1])))
+    files.sort(key=lambda x: str(x[1]))
 
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
         for p, rel in files:

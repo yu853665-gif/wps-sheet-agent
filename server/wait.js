@@ -10,8 +10,8 @@
  * 退出码：0 就绪，1 超时
  */
 
-import { existsSync, readFileSync } from 'node:fs'
 import { PID_FILE, resolvePort } from './paths.js'
+import { readPid as readPidFile, isPidAlive } from './utils.js'
 
 function arg(name, fallback) {
     const i = process.argv.indexOf(name)
@@ -21,16 +21,7 @@ function arg(name, fallback) {
 
 const PORT = resolvePort()
 const TIMEOUT = Number(arg('--timeout', 15000))
-
-function readPid() {
-    if (!existsSync(PID_FILE)) return 0
-    try {
-        const pid = Number(readFileSync(PID_FILE, 'utf8').trim())
-        return pid > 0 ? pid : 0
-    } catch {
-        return 0
-    }
-}
+const readPid = () => readPidFile(PID_FILE)
 
 /**
  * 进程「死透了」的判定。
