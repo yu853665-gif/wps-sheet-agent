@@ -1,5 +1,5 @@
 /**
- * bench/cnpc-payroll-eval.mjs —— 中国石油企业大规模薪酬核算 + 四层上下文压缩压力测评
+ * bench/eval/cnpc-payroll-eval.mjs —— 中国石油企业大规模薪酬核算 + 四层上下文压缩压力测评
  *
  * 模拟中国石油天然气集团有限公司 2026年12月薪酬核算总账（2,420 人 × 4 张表 × 8 家二级单位 × 4 大板块）：
  *   1. 在岗薪酬明细（2,000 行，第 1 行合并大标题 + 第 2 行真表头，含 8 格文本型工资、4 格带空格单位、3 条表内重复）
@@ -15,7 +15,7 @@
  *   C5：紧预算（limit=28K）4 轮连续长会话上下文压缩与抗失忆压力测试
  *
  * 用法：
- *   node bench/cnpc-payroll-eval.mjs [--only=C1,C4,C5] [--out=report.json]
+ *   node bench/eval/cnpc-payroll-eval.mjs [--only=C1,C4,C5] [--out=report.json]
  */
 
 import fs from 'node:fs'

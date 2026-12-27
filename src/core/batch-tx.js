@@ -5,6 +5,7 @@
  */
 import { READ_ONLY_TOOLS } from './tool-schemas.js'
 import { normalizeToolArgs } from './tool-normalize.js'
+import { createRecoveryCatchTracker } from './common.js'
 
 /** 各写类工具的「目标区域」参数名（事务抓快照要用）。 */
 const TX_TARGET_KEY = new Map([
@@ -363,6 +364,26 @@ export function createBatchRunner({ sheetApi, runOne, isReadOnlyTool, withBook }
             throw err
         }
 
+        // 执行前预检嵌套 batch，确保前序 0 步已执行
+        for (let i = 0; i < operations.length; i++) {
+            const tn = (operations[i] && (operations[i].tool || operations[i].name)) || ''
+            if (tn === 'batch') {
+                const err = new Error(`[EARGS] batch 内不能再嵌套 batch（第 ${i + 1} 步），请把步骤平铺在 operations 里`)
+                err.code = 'EARGS'
+                err.retryable = false
+                throw err
+            }
+        }
+        const hasMutatingOp = operations.some((o) => {
+            const tn = (o && (o.tool || o.name)) || ''
+            return tn && !isReadOnlyTool(tn, o?.args)
+        })
+        const noTxMeta = {
+            enabled: false,
+            rolledBack: false,
+            note: '未开启事务（transaction 未传或为 false）：已执行的写步骤不会自动回滚；如需原子回滚请传 transaction:true。'
+        }
+
         /** 自动包裹的说明要带回结果，避免模型把「被兜底」当成「本来就是对的」。 */
         const fixes = autoWrapped ? {
             autoWrapped: true,
@@ -669,6 +690,7 @@ function resolveTxMode(transaction, operations) {
                 const deletedCharts = []
                 const deletedImages = []
                 const failedRestores = []
+                const catchTracker = createRecoveryCatchTracker()
                 let restoredFormats = 0
                 let restoredViews = 0
 
@@ -729,7 +751,9 @@ function resolveTxMode(transaction, operations) {
                         try {
                             const rFmt = sheetApi.restoreRangeFormat(fs.snap)
                             if (rFmt && rFmt.ok) restoredFormats++
-                        } catch { /* 若该表为本事务新建且已删，忽略 */ }
+                        } catch (eFmt) {
+                            catchTracker.record(`restoreRangeFormat#${fs.step}`, eFmt)
+                        }
                     }
                 }
                 if (typeof sheetApi.restoreViewState === 'function') {
@@ -738,7 +762,9 @@ function resolveTxMode(transaction, operations) {
                         try {
                             const rView = sheetApi.restoreViewState(vs.snap)
                             if (rView && rView.ok) restoredViews++
-                        } catch { /* ignore */ }
+                        } catch (eView) {
+                            catchTracker.record(`restoreViewState#${vs.step}`, eView)
+                        }
                     }
                 }
 
@@ -754,7 +780,8 @@ function resolveTxMode(transaction, operations) {
                     ...(deletedImages.length ? { deletedImages } : {}),
                     ...(restoredFormats ? { restoredFormats } : {}),
                     ...(restoredViews ? { restoredViews } : {}),
-                    ...(failedRestores.length ? { failedRestores } : {})
+                    ...(failedRestores.length ? { failedRestores } : {}),
+                    ...catchTracker.summary()
                 }
             }
 
@@ -971,7 +998,9 @@ function resolveTxMode(transaction, operations) {
                 if (stopOnError === true) {
                     return {
                         executed: results.length, total: operations.length, stopped: true,
-                        ok: okCount, failed: results.length - okCount, results: emitResults(results), ...fixes
+                        ok: okCount, failed: results.length - okCount,
+                        ...(!tx && hasMutatingOp ? { transaction: noTxMeta } : {}),
+                        results: emitResults(results), ...fixes
                     }
                 }
             }
@@ -1029,7 +1058,7 @@ function resolveTxMode(transaction, operations) {
                     }),
                     ...uncoveredInfo()
                 }
-            } : {}),
+            } : (hasMutatingOp ? { transaction: noTxMeta } : {})),
             results: emitResults(results),
             ...(String(detail || '').toLowerCase() === 'compact' ? { detail: 'compact' } : {}),
             ...fixes

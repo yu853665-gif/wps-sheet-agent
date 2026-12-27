@@ -3,7 +3,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![WPS Office](https://img.shields.io/badge/WPS%20Office-Sheet%20%2B%20Word%20Add--in-2563EB)](#快速开始)
 [![Node.js](https://img.shields.io/badge/Node.js-18%2B-16A34A)](#快速开始)
-[![Tests](https://img.shields.io/badge/Tests-1542%20Core%20%2B%20252%20Word-0F7B57)](#测试与验证)
+[![Tests](https://github.com/yu853665-gif/wps-sheet-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/yu853665-gif/wps-sheet-agent/actions/workflows/ci.yml)
 
 一个**直接运行在 WPS 表格与 WPS 文字（Word）任务窗格内**的开源双宿主 AI Agent 加载项：用自然语言直驱公式联动、图表透视、文档排版与跨应用数据直连，同时通过同一个 `127.0.0.1:8787` 本地服务对外提供 REST API。
 
@@ -13,7 +13,7 @@
 
 ## 核心能力一览
 
-### 1. WPS 表格引擎（43 个原生工具）
+### 1. WPS 表格引擎（45 个原生工具）
 
 ![WPS 表格核心引擎](docs/images/02-sheet-engine.jpg)
 
@@ -33,7 +33,8 @@
 
 ![三层安全护栏与本地优先架构](docs/images/04-safety-architecture.jpg)
 
-- **三层安全护栏**：`Chat` 只读模式工具层硬拦截（`EREADONLY`）、存档中心改前自动存档与差异回退、删表/清空/排序等高危操作二次确认。
+- **三层安全护栏（Agent 对话路径）**：`Chat` 只读模式工具层硬拦截（`EREADONLY`）、存档中心改前自动存档与差异回退、删表/清空/排序等高危操作二次确认。
+- **默认鉴权与脱敏（本地服务）**：首次启动自动生成随机 Bearer Token（落盘至 `%APPDATA%\kingsoft\wps\jsaddons\agent-token`，同源面板与 `/admin` 自动内存注入免手填）；`GET /config` 永不回吐明文 Key/Token；WebSocket `/bridge` 校验 Origin 与负载上限；LLM 代理拦截云元数据/私网地址与自递归端口（保留本机 Ollama/vLLM 回环支持）。**边界说明**：REST API 面向已持 Token 的本机可信程序，不附带 Agent 交互式只读或二次确认弹窗护栏。
 - **四层 KV-Cache 友好上下文压缩**：参考 `dsh-sieve` / `microCompact`，配合 BPE 校准估算与 HTTP 400/413 超窗自动重压自救，云端大模型与本地小模型都能稳跑长任务。
 - **本地桥接与 REST API**：统一经 `127.0.0.1:8787` 托管面板、会话/存档存储、LLM 代理与对外 REST 接口，并提供 `/admin` 可视化控制台。
 
@@ -122,14 +123,17 @@ wps-sheet-agent/
 ## 测试与验证
 
 ```bash
-npm run lint           # 静态语法、相对导入、安全基线、双 Mock 契约 + TS checkJs 门禁
-npm test               # 核心全套（selftest + tests/e2e.mjs + verify + ui-timeline）
-npm run test:word      # Word 真实场景与 Harness 回归（252 项）
-npm run test:smoke:mock # 离线双宿主端到端冒烟（38 项）
-npm run test:bench     # 全量离线基准（含合并后的 multi-book / deep-read）
-npm run doctor         # 9 项运行环境体检
-npm run build          # Vite 生产构建（chrome80 -> dist/）
-npm run pack:release   # 生成精简用户交付包 -> release/
+# 干净克隆首次运行测试需先构建 dist/
+npm ci && npm run build
+
+npm run lint            # 静态语法、导入、安全基线、双 Mock 契约 + TS 5.9 checkJs 门禁
+npm test                # 核心套件：selftest (929) + e2e (179+) + verify (422) + ui-timeline (16)
+npm run test:word       # Word 真实场景与 Harness 回归（252 项）
+npm run test:smoke:mock # 离线双宿主端到端冒烟（含未鉴权 401 校验）
+npm run test:bench      # 全量离线基准（含合并后的 multi-book / deep-read）
+npm run doctor          # 10 项运行环境体检
+npm run build           # Vite 生产构建（chrome80 -> dist/）
+npm run pack:release    # 生成精简用户交付包 -> release/
 ```
 
 按需生成压测种子表或跑实机大模型测评：

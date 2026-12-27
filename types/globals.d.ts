@@ -18,13 +18,16 @@ interface Window {
     OnNewDocumentApiEvent?: any
     __SHEET_AGENT_HTTP?: string
     __SHEET_AGENT_TOKEN?: string
+    __WPS_AGENT_TOKEN__?: string
     __WPS_AGENT_DEBUG?: any
+    __WPS_AGENT_DEBUG__?: boolean
 }
 
 declare var Application: any
 declare var wps: any
 declare var __SHEET_AGENT_HTTP: string | undefined
 declare var __SHEET_AGENT_TOKEN: string | undefined
+declare var __WPS_AGENT_TOKEN__: string | undefined
 declare var __WPS_HOST_OVERRIDE: string | undefined
 
 // Node.js 运行时全局与内置模块轻量声明（无需额外安装 @types/node）

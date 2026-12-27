@@ -51,6 +51,9 @@ export const START_LOCK_FILE = join(LOG_DIR, 'agent-start.lock')
 /** 「用户主动停止」的闸门：存在时 watchdog 不再拉起任何东西。 */
 export const STOP_FLAG = join(LOG_DIR, 'agent-stopped.flag')
 
+/** 默认自动生成的本地服务随机 Bearer Token 文件。 */
+export const TOKEN_FILE = join(LOG_DIR, 'agent-token')
+
 /**
  * 解析端口：`--port` > 环境变量 `WPS_AGENT_PORT` > 8787。
  *
@@ -63,4 +66,24 @@ export function resolvePort(argv = process.argv) {
     if (Number.isFinite(fromArg) && fromArg > 0) return fromArg
     const fromEnv = Number(process.env.WPS_AGENT_PORT)
     return Number.isFinite(fromEnv) && fromEnv > 0 ? fromEnv : 8787
+}
+
+/**
+ * 解析监听地址：`--host` > 环境变量 `WPS_AGENT_HOST` > 127.0.0.1。
+ *
+ * @param {string[]} [argv] 默认 process.argv
+ * @returns {string} host
+ */
+export function resolveHost(argv = process.argv) {
+    const i = argv.indexOf('--host')
+    const fromArg = i >= 0 ? String(argv[i + 1] || '').trim() : ''
+    if (fromArg) return fromArg
+    const fromEnv = String(process.env.WPS_AGENT_HOST || '').trim()
+    return fromEnv || '127.0.0.1'
+}
+
+/** 判断是否为本机回环地址。 */
+export function isLoopbackHost(host) {
+    const h = String(host || '').trim().toLowerCase()
+    return h === '127.0.0.1' || h === 'localhost' || h === '::1' || h === '[::1]'
 }

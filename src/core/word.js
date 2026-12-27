@@ -63,6 +63,15 @@ const wordApi = {
     captureDocCheckpoint, diffDocCheckpoint, restoreDocCheckpoint
 }
 
-if (typeof window !== 'undefined') window.wordApi = wordApi
+// 默认仅挂载受限只读调试句柄；仅显式设置 window.__WPS_AGENT_DEBUG__ = true 时暴露完整实例
+if (typeof window !== 'undefined') {
+    window.wordApi = window.__WPS_AGENT_DEBUG__ === true
+        ? wordApi
+        : Object.freeze({
+            readDoc: (o) => wordApi.readDoc(o),
+            auditDoc: () => wordApi.auditDoc(),
+            getSectionOutline: () => wordApi.getSectionOutline()
+        })
+}
 
 export default wordApi

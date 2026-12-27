@@ -4,6 +4,41 @@
 
 ---
 
+## [Unreleased] - 2026-12-27（安全加固、可靠性与可维护性三大批整改）
+
+### P0 安全加固（第一批）
+- `GET /config` 真脱敏、`POST /config` 移出 `AUTH_EXEMPT` 并支持字段校验与密钥保留；新增 `useSavedKey: true` 同源校验代管。
+- 默认生成持久化随机 Bearer Token（`agent-token`，`0600`）；收窄 `AUTH_EXEMPT`；未鉴权 `/health` 仅返回最小存活字段；`timingSafeEqual` 常量时间比对。
+- WebSocket `/bridge` 增加 Origin 白名单校验、`maxPayload`（8MB）与 `pending` 队列上限（64）。
+- `/llm/chat` 增加 SSRF 防护（硬拦云元数据/link-local，默认拦截私网 LAN，防自身端口回环）、上游超时与非流式 4MB 响应上限。
+- 移除 `createToolRunner` / `createWordToolRunner` 裸 `...ops` 展开，限制 `window.sheetApi` / `window.wordApi` 只读子集；导出写文件操作移出只读集合；`daemon.js stop` 增加项目进程身份校验。
+- 新增 `.github/workflows/ci.yml`（GitHub Actions `lint` + `build` + 全套测试门禁）；对齐 `README.md` / `docs/GUIDE.md` / `docs/API.md` / `SKILL.md` 口径。
+
+### P1 正确性与韧性（第二批）
+- 幻觉拦截升级：新增 `collectSucceededToolCalls` 与 9 类具体动作的 `CLAIM_ALIGNMENT_RULES` 宣称-工具对齐校验（跳过否定语境）。
+- 动态上下文游标改为首轮 LLM 成功后提交，无工具失败回滚悬空 `user` 消息，有工具中途中断补齐 `assistant` 占位。
+- `llm.js` 结构化错误（`status`/`code`/`retryable`/`retryAfterMs`）、429/5xx 指数退避重试，以及 SSE 流异常 `reader.cancel()`。
+- Sheet `batch` 未开启事务显式返回 `transaction: { enabled: false }`；Sheet/Word/REST 三处 `batch` 均执行前预检禁止嵌套；Word `batch` 修复首步半改抛错漏回滚；向模型收回 `skipUndo` 与破坏性工具 `backup: false`。
+- `serveStatic` 增加 `decodeURIComponent` / `\0` / 敏感文件黑名单 / `realpathSync` 符号链接越界拦截，且令牌注入仅限本机回环；`/admin` 支持 `Token` 手填与 `#token=` 解析。
+- 修复全部根 `.bat` 脚本的 `pause` 覆盖 `%errorlevel%` 问题，优先使用 `npm ci`；`docs/API.md` 补齐全部 **103** 路由分类索引。
+
+### P2 可维护性与诊断（第三批）
+- 抽出双宿主共享模块 `src/core/common.js`（`codedError` / `toBgr` / `isValidColor` / `fromBgrToHex` / `assertKnownArgsFromSchemas` / `safeStorage*` / `createRecoveryCatchTracker`）；清理死代码 `CHANGE_TOOLS`、`last_row`/`last_column` 与未使用导入。
+- `budget.js` 升级按码点计算 CJK 扩展 B–G、假名与韩文 token 权重；新增 `resetCalibration()`（切换模型自动重置倍率）；修复 `truncateToolResult(undefined)` 抛错与超限兜底返回合法 JSON。
+- 无环 DAG 模块化拆分：`word-tools.js` → `word-tool-schemas.js`、`sheet/read.js` → `sheet/profile.js`、`sheet/write.js` → `sheet/sheet-ops.js`、`server/server.js` → `server/{static,guardian}.js`，并拆分 `SheetAgent.send()` 巨型方法。
+- 新增 `src/core/tool-registry.js` 单一真相源工具注册表与 `verifyToolRegistryConsistency()` 一致性校验（补齐 4 个缺失的 `describeChange` 文案）。
+- 关键恢复路径（`batch-tx.js`、`checkpoint.js`、`backup.js`、`word/doc.js`）接入 `createRecoveryCatchTracker()` 分级透出 `swallowedErrors` 与 `restoreWarnings`。
+
+## [1.0.1] - 2026-12-25
+
+- 工程瘦身与 GitHub 发布就绪：拆分 `README.md` 与 `docs/GUIDE.md`、嵌入 4 张 16:9 JPG 展示图、合并 `bench/deep-read.mjs`（423 项）与 `bench/multi-book.mjs`（166 项）为子进程隔离套件、精简发布打包脚本 `pack-release.py`。
+
+## [1.0.0] - 2026-12-24
+
+- 首个双宿主公开发布版本：WPS 表格（ET）45 工具 + WPS 文字（Word）38 工具 = 83 工具、四层上下文压缩、FactLedger 事实账本、存档中心与对话级回退。
+
+---
+
 ## 第二十一轮：工程瘦身与核心巨石文件无环拆分
 
 - **清理冗杂与公共底座收口**：删除一次性旧脚本 `server/auto-rebuild.mjs` / `server/rebuild-rank.mjs`；抽出 `server/utils.js` 统一 8 个服务端脚本的 PID/探活/原子写 JSON 工具函数；抽出 `src/core/http-client.js` 统一 `checkpoints.js` 与 `session.js` 的 HTTP 客户端；精简 `pack-release.py` 默认用户包（排除 `scripts/`、`types/`、`doctor.js`、`pack-release.py`、`server/{selftest,verify,fakewps}.js`）；收敛 `src/core/` 下 74 处仅内部使用的无用 `export`；将历史迭代志归档至 `docs/CHANGELOG.md`。

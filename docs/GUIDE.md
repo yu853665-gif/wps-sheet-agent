@@ -119,7 +119,7 @@
 
 ### 工具一览
 
-表格侧工具按八组组织（共 43 个原生工具）：
+表格侧工具按八组组织（共 45 个原生工具）：
 
 | 分组 | 主要工具 | 说明 |
 |---|---|---|
@@ -159,7 +159,7 @@
 - **参数截断诊断**：`finish_reason:"length"` 截断工具参数时不执行，定位断点和未闭合字段并引导分批写入。
 - **文档变更感知**：记住文档名与表名集合，检测到表消失或未保存状态时主动提醒先重读确认。
 - **回答/思考预算保护**：正文被 `length` 截断时自动续写最多 2 次；思考耗尽预算导致正文为空时提高输出上限并重做 1 次；DOM 增量采用 `requestAnimationFrame` + `Text.appendData` 避免卡顿。
-- **排名表防错**：避免 `LARGE + MATCH` 在并列时错乱，统一走 `paste_values` → `sort_range` → `fill_series`（也可使用 `node server/rebuild-rank.mjs --source Sheet1 --target 软工排名 --major 软工 --key GPA`）。
+- **排名表防错**：避免 `LARGE + MATCH` 在并列时错乱，统一走 `paste_values` → `sort_range` → `fill_series`。
 
 ### 上下文控制
 
@@ -233,7 +233,7 @@ npm run daemon:status    # 查看状态与健康检查
 npm run daemon:stop      # 写入停止闸门并彻底停止
 npm run daemon:restart   # 干净重启
 npm run server           # 前台调试运行
-npm run doctor           # 9 项运行环境体检（scripts/doctor.js）
+npm run doctor           # 10 项运行环境体检（scripts/doctor.js）
 ```
 
 日志位置：`%APPDATA%\kingsoft\wps\jsaddons\agent-server.log`。

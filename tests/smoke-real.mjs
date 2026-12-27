@@ -10,11 +10,11 @@
  *   3. 支持 --mock 离线全链路自验（临时拉起真实 server/server.js + 双端 WebSocket BridgeClient）。
  *
  * 用法：
- *   node smoke-real.mjs                    # 打本地服务当前连接的 WPS 表格 & 文字
- *   node smoke-real.mjs --host sheet       # 只测 WPS 表格
- *   node smoke-real.mjs --host word        # 只测 WPS 文字
- *   node smoke-real.mjs --url http://127.0.0.1:8787
- *   node smoke-real.mjs --mock             # 离线自验（假宿主 + 真 HTTP/WS 桥）
+ *   node tests/smoke-real.mjs                    # 打本地服务当前连接的 WPS 表格 & 文字
+ *   node tests/smoke-real.mjs --host sheet       # 只测 WPS 表格
+ *   node tests/smoke-real.mjs --host word        # 只测 WPS 文字
+ *   node tests/smoke-real.mjs --url http://127.0.0.1:8787
+ *   node tests/smoke-real.mjs --mock             # 离线自验（假宿主 + 真 HTTP/WS 桥）
  */
 
 import fs from 'node:fs'
@@ -40,6 +40,13 @@ const hostIdx = argv.indexOf('--host')
 const hostMode = hostIdx >= 0 ? String(argv[hostIdx + 1] || 'all').toLowerCase() : 'all'
 const urlIdx = argv.indexOf('--url')
 let BASE = (urlIdx >= 0 && argv[urlIdx + 1]) ? String(argv[urlIdx + 1]).replace(/\/+$/, '') : (process.env.AGENT_URL || 'http://127.0.0.1:8787')
+let TOKEN = String(process.env.WPS_AGENT_TOKEN || '').trim()
+if (!TOKEN && !mockMode) {
+    try {
+        const { TOKEN_FILE } = await import('../server/paths.js')
+        if (fs.existsSync(TOKEN_FILE)) TOKEN = fs.readFileSync(TOKEN_FILE, 'utf8').trim()
+    } catch { /* ignore */ }
+}
 
 let pass = 0
 let fail = 0
@@ -61,7 +68,10 @@ async function api(route, body, method = 'POST') {
     const t0 = Date.now()
     const res = await fetch(BASE + route, {
         method,
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+            'Content-Type': 'application/json',
+            ...(TOKEN ? { Authorization: `Bearer ${TOKEN}` } : {})
+        },
         body: method === 'GET' ? undefined : JSON.stringify(body || {})
     })
     const ms = Date.now() - t0
@@ -79,7 +89,8 @@ async function startMockEnvironment() {
 
     const port = 18700 + Math.floor(Math.random() * 1000)
     BASE = `http://127.0.0.1:${port}`
-    const srv = spawn(process.execPath, [resolve(__dirname, '../server/server.js'), '--port', String(port)], {
+    TOKEN = 'smoke-mock-token-0123456789'
+    const srv = spawn(process.execPath, [resolve(__dirname, '../server/server.js'), '--port', String(port), '--token', TOKEN], {
         stdio: ['ignore', 'pipe', 'pipe'],
         env: { ...process.env, WPS_AGENT_NO_GUARDIAN: '1' }
     })
@@ -131,16 +142,26 @@ async function startMockEnvironment() {
         }
     }
 
-    const etBridge = new BridgeClient({ url: `ws://127.0.0.1:${port}/bridge`, appType: 'et' })
+    const etBridge = new BridgeClient({ url: `ws://127.0.0.1:${port}/bridge`, token: TOKEN, appType: 'et' })
     etBridge.registerSheetOps()
     wrapClient(etBridge, etWps.app)
 
-    const wpsBridge = new BridgeClient({ url: `ws://127.0.0.1:${port}/bridge`, appType: 'wps' })
+    const wpsBridge = new BridgeClient({ url: `ws://127.0.0.1:${port}/bridge`, token: TOKEN, appType: 'wps' })
     wpsBridge.registerWordOps(wordMod.default)
     wrapClient(wpsBridge, wordMock.app)
 
     etBridge.connect()
     wpsBridge.connect()
+
+    // 验证鉴权收紧：未带 token 调受保护接口返回 401，未鉴权 /health 仅返回最小信息
+    const unauthRes = await fetch(`${BASE}/api/sheets`)
+    check('未鉴权调 /api/sheets 返回 401', unauthRes.status === 401, `HTTP ${unauthRes.status}`)
+    const unauthSess = await fetch(`${BASE}/api/sessions`)
+    check('未鉴权调 /api/sessions 返回 401', unauthSess.status === 401, `HTTP ${unauthSess.status}`)
+    const unauthHealth = await (await fetch(`${BASE}/health`)).json()
+    check('未鉴权 /health 仅回最小信息（无 clientStates/pid）',
+        unauthHealth.ok === true && unauthHealth.clientStates === undefined && unauthHealth.pid === undefined,
+        JSON.stringify(unauthHealth))
 
     // 等待双端连上桥
     for (let i = 0; i < 40; i++) {

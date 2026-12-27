@@ -2,21 +2,27 @@
 
 基地址：`http://127.0.0.1:8787`（默认）
 
+> **文档覆盖范围说明**：正文详述高频核心接口的完整请求/响应示例；文末[完整端点索引（全部 103 个路由）](#完整端点索引全部-103-个路由)与 `server/server.js` `ROUTES` 一一对应（共 **103** 个路由），实时列表也可通过 `GET /api/features` 或 `/admin` 控制台查看。
+
 ---
 
 ## 通用约定
 
 ### 鉴权
 
-服务端配置了 token 时（`--token` / `WPS_AGENT_TOKEN` / `server/config.json`），
-所有接口需带下列任一请求头：
+本地服务首次启动会自动生成随机 32 字节 hex Bearer Token，保存在：
+`%APPDATA%\kingsoft\wps\jsaddons\agent-token`（权限 `0600`），也可通过 `--token` / `WPS_AGENT_TOKEN` / `server/config.json` 覆盖（优先级：**CLI > env > file > 自动生成**）。
+
+同源任务窗格面板与 `/admin` 控制台会由服务端自动注入内存令牌，双击打开免手填。外部程序调用除免鉴权接口外，均需带下列任一请求头：
 
 ```
 Authorization: Bearer <token>
 X-Agent-Token: <token>
 ```
 
-未配置 token 时不校验（此时应确保只监听本机地址）。
+免鉴权路由包含：`GET /health`（未鉴权仅返回 `{ ok, service, clients, version }` 最小存活信息）、`GET /api/version`、`GET /config`（密钥已脱敏）、`GET /admin`（仅静态控制台 HTML 壳；非回环访问不注入内存令牌，数据接口仍需鉴权）。其余接口（含 `POST /config`、`POST /log`、`sessions`、`checkpoints`、表格/Word 操作与 `/llm/chat`）均受 Bearer Token 保护。
+
+> **安全边界说明**：本 REST API 面向已持 Token 的本机可信调用方，**不附带** Agent 对话路径上的 Chat 只读模式或高危二次确认弹窗护栏。
 
 ### 响应格式
 
@@ -61,6 +67,19 @@ X-Agent-Token: <token>
 
 ### GET /health
 
+未鉴权请求仅返回最小存活信息：
+
+```json
+{
+  "ok": true,
+  "service": "wps-sheet-agent",
+  "clients": 1,
+  "version": "1.0.1"
+}
+```
+
+携带合法 Bearer Token 时额外返回 `clientStates`、`pid`、`uptime`、`watchdogPid`、`watchdogAlive`、`checkpoints` 等诊断字段：
+
 ```json
 {
   "ok": true,
@@ -75,7 +94,7 @@ X-Agent-Token: <token>
       "sheets": ["Sheet1", "汇总"]
     }
   ],
-  "version": "1.0.0"
+  "version": "1.0.1"
 }
 ```
 
@@ -565,7 +584,7 @@ curl "http://127.0.0.1:8787/api/ops?lines=30"
 
 | 参数 | 类型 | 必填 | 说明 |
 |---|---|---|---|
-| `operations` | array | 是 | 每步 `{method, path, body}`，`method` 默认 `POST` |
+| `operations` | array | 是 | 每步 `{method, path, body}`，`method` 默认 `POST`；单次最多 **50** 步，执行前预检禁止嵌套 `POST /api/batch` 或 `POST /api/batch-tx` |
 | `stopOnError` | boolean | 否 | 默认 `true`，某步失败即停止 |
 
 ```json
@@ -617,7 +636,7 @@ curl "http://127.0.0.1:8787/api/ops?lines=30"
 
 ### GET /config
 
-读取持久化配置（就是面板设置里的内容）。免鉴权 —— 配置里存着 token，要求鉴权会死锁。
+读取持久化配置（API Key 与 Bridge Token **已脱敏**）。免鉴权仅用于让 `ribbon.js` 启动时读取 `autoOpenPane` 等非敏感选项，绝不返回明文密钥。
 
 ```json
 {
@@ -625,10 +644,17 @@ curl "http://127.0.0.1:8787/api/ops?lines=30"
   "result": {
     "llm": {
       "baseUrl": "https://api.deepseek.com/v1",
-      "apiKey": "sk-...",
+      "apiKey": "",
+      "hasApiKey": true,
+      "apiKeyMasked": "sk-t****-key",
       "model": "deepseek-chat"
     },
-    "api": { "url": "", "token": "" },
+    "api": {
+      "url": "",
+      "token": "",
+      "hasToken": false,
+      "tokenMasked": ""
+    },
     "contextLimit": 100000
   }
 }
@@ -641,7 +667,12 @@ curl "http://127.0.0.1:8787/api/ops?lines=30"
 
 ### POST /config
 
-保存配置。请求体即完整配置对象，覆写落盘。
+保存配置。**服务端启用 `--token` 时受鉴权保护**（需带 `Authorization: Bearer <token>` 或 `X-Agent-Token`）。
+
+密钥合并规则：
+- `llm.apiKey` / `api.token` 留空或等于脱敏占位串时，**保留磁盘上已有的旧密钥**；
+- 传入新值时覆盖保存；
+- 显式传 `llm.clearApiKey: true` 或 `api.clearToken: true` 可清空已保存密钥。
 
 ```json
 {
@@ -651,7 +682,20 @@ curl "http://127.0.0.1:8787/api/ops?lines=30"
 }
 ```
 
-响应：`{ "ok": true, "result": { "saved": true, "file": "...agent-config.json" } }`
+响应：
+```json
+{
+  "ok": true,
+  "result": {
+    "saved": true,
+    "file": "...agent-config.json",
+    "hasApiKey": true,
+    "apiKeyMasked": "sk-t****-key",
+    "hasToken": false,
+    "tokenMasked": ""
+  }
+}
+```
 
 面板里改任意字段都会自动调用它 —— 所以重开 WPS、换文档都不用重填。
 
@@ -675,14 +719,15 @@ LLM 代理。把请求转发到任意 OpenAI 兼容端点，专为解决浏览�
 | 参数 | 必填 | 说明 |
 |---|---|---|
 | `baseUrl` | 是 | 兼容端点根地址，内部拼 `/chat/completions` |
-| `apiKey` | 是 | 服务商密钥，由服务端放进 `Authorization` |
+| `apiKey` | 与 `useSavedKey` 二选一 | 服务商密钥，由服务端放进 `Authorization` |
+| `useSavedKey` | 否 | 设为 `true` 时使用服务端已保存的 `llm.apiKey`；**强制校验 `baseUrl` 与已保存 `baseUrl` 严格同源**，跨源直接拒绝（400） |
 | `messages` | 是 | OpenAI 格式消息数组 |
 | `tools` | 否 | function calling 工具定义 |
 | `stream` | 否 | `true` 时以 SSE 透传上游 |
 
 - `stream: false` → 原样返回上游 JSON
 - `stream: true` → `text/event-stream` 逐块透传
-- 上游非 2xx → 本接口返回 400，`error` 内含上游状态与响应片段
+- 上游非 2xx → 透传上游 HTTP 状态码，并附带 `X-LLM-Proxy-Upstream: 1` 响应头
 
 推理模型（`deepseek-reasoner` 等）的 `reasoning_content` 增量会原样透传，
 面板据此渲染「思考过程」块。字段名兼容 `reasoning_content` / `reasoning` / `thinking`。
@@ -717,3 +762,132 @@ LLM 代理。把请求转发到任意 OpenAI 兼容端点，专为解决浏览�
 - 服务默认只监听 `127.0.0.1`，不对外暴露。
 - 需要跨机访问时，用 `--host 0.0.0.0` 并**务必设置 token**，同时用防火墙限制来源。
 - token 会随 WebSocket 握手参数传递，勿在公网环境复用弱 token。
+
+---
+
+## 完整端点索引（全部 103 个路由）
+
+以下索引与 `server/server.js` `ROUTES` 严格对齐（共 103 个路由）。
+
+### 元信息与服务管理（10）
+
+| 方法 | 路径 | 鉴权 | 说明 |
+|---|---|---|---|
+| `GET` | `/health` | 免鉴权（最小集）/ 带 Token（全量） | 健康检查：进程、连接数、运行时长 |
+| `GET` | `/status` | 需 Token | 服务与配置摘要 |
+| `GET` | `/admin` | 免鉴权（HTML 壳，非回环不注入 Token） | 双宿主控制台页面 |
+| `GET` | `/api/features` | 需 Token | 双宿主工具与 REST 接口目录 |
+| `GET` | `/api/ops` | 需 Token | 最近的操作日志 |
+| `GET` | `/api/version` | 免鉴权 | 加载项源码指纹（热重载用） |
+| `POST` | `/api/probe` | 需 Token | 加载项能力与耗时探测 |
+| `POST` | `/api/reload` | 需 Token | 让面板重新载入 |
+| `POST` | `/api/service/stop` | 需 Token | 停止本地服务（立停止闸门，不自动复活） |
+| `POST` | `/api/service/restart` | 需 Token | 重启本地服务（单实例安全） |
+
+### 表格 ET 操作（43）
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| `GET` | `/api/sheets` | 列出工作表与当前活动表 |
+| `POST` | `/api/read` | 读取区域（`offset` 分页、`visibleOnly` 可见行、`verify` 校验公式） |
+| `POST` | `/api/write` | 写入值或公式（二维数组；`sheets` 广播 / `verify` 自校验） |
+| `POST` | `/api/formula` | 写单个公式 |
+| `POST` | `/api/fill-formula` | 按模板批量填充公式（自动相对引用平移） |
+| `POST` | `/api/fill-series` | 填数字序列（名次/编号列） |
+| `POST` | `/api/paste-values` | 公式固化为静态值 |
+| `POST` | `/api/replace` | 查找替换（跳过公式格） |
+| `POST` | `/api/dedupe` | 按列去重（默认先备份原区域） |
+| `POST` | `/api/filter-to-sheet` | 按条件筛选并导出到新表（不改源表） |
+| `POST` | `/api/filter` | 自动筛选开关（`field`+`criteria` 可按条件筛选） |
+| `POST` | `/api/clear` | 清空内容或格式 |
+| `POST` | `/api/format` | 设置字体/颜色/边框/条件格式 |
+| `POST` | `/api/read-format` | 读取区域格式信息（字号、字体、颜色、合并区等） |
+| `POST` | `/api/merge` | 合并或取消合并 |
+| `POST` | `/api/selection` | 当前选区（`preview:true` 带前几行内容） |
+| `POST` | `/api/context` | 工作簿结构文本（与面板 Agent 同口径） |
+| `POST` | `/api/sheet` | 新增/删除/重命名工作表 |
+| `POST` | `/api/workbook` | 新建/列出/安全关闭工作簿 |
+| `POST` | `/api/batch-tx` | 带 `cells`/`full` 事务回滚的批量工具调用 |
+| `POST` | `/api/batch` | REST 串行批量调用（上限 50 步，禁嵌套） |
+| `POST` | `/api/recalculate` | 重算公式 |
+| `POST` | `/api/profile` | 列画像：去重值/频次/数值区间（`exclude` 排除旁注区） |
+| `POST` | `/api/audit` | 脏数据体检：重复行/文本型数字/首尾空格/同值异型 |
+| `POST` | `/api/analyze` | 多表一站式分析（分组聚合+落块+回读） |
+| `POST` | `/api/blocks` | 已写块清单（表/区域/时间） |
+| `POST` | `/api/blocks/record` | 块登记落盘 |
+| `POST` | `/api/blocks/persisted` | 读回落盘的块登记 |
+| `POST` | `/api/group-summary` | 分组聚合：`groupBy` + `aggs` |
+| `POST` | `/api/coerce-numbers` | 文本型数字转真数值（格式设 General） |
+| `POST` | `/api/cleanup-backups` | 列出/清理 `_备份_*` 表（默认只预览） |
+| `POST` | `/api/inspect` | 区域概览 |
+| `POST` | `/api/find` | 查找单元格 |
+| `POST` | `/api/extent` | 探测已用区域 |
+| `POST` | `/api/sort` | 排序 |
+| `POST` | `/api/insert-delete` | 插入/删除行列 |
+| `POST` | `/api/copy` | 复制区域（可跨表、可只复制值） |
+| `POST` | `/api/autofit` | 自适应列宽/行高 |
+| `POST` | `/api/freeze` | 冻结窗格 |
+| `POST` | `/api/chart` | 图表管理（创建/列出/修改/删除/导出图片） |
+| `POST` | `/api/image` | 表格图片管理（插入/列出/调整/删除/区域导出图片） |
+| `POST` | `/api/pivot` | 创建数据透视表（`auto`/`native`/`matrix`） |
+| `POST` | `/api/link-formulas` | 按列名语义生成零错位跨表联动公式 |
+
+### 文字 WPS 操作（42）
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| `GET` | `/api/word/info` | 文档基本信息（段数/字数/表格数） |
+| `GET` | `/api/word/context` | 文档上下文快照 |
+| `GET` | `/api/word/selection` | 当前选区快照 |
+| `GET` | `/api/word/thesis-analyze` | 论文结构与 GB/T 合规分析 |
+| `GET` | `/api/word/sections` | 分节、页面设置与页眉页脚大纲 |
+| `GET` | `/api/word/undo` | 内存撤销快照栈列表 |
+| `POST` | `/api/word/undo` | 撤销最近 N 步修改 |
+| `POST` | `/api/word/read` | 分页读取段落 |
+| `POST` | `/api/word/read-range` | 按字符区间读取正文 |
+| `POST` | `/api/word/search` | 搜索文档文本 |
+| `POST` | `/api/word/find` | 查找段落/锚点位置 |
+| `POST` | `/api/word/doc` | 文档级管理（统计/保存/打开/新建/关闭） |
+| `POST` | `/api/word/insert` | 插入正文段落 |
+| `POST` | `/api/word/replace-para` | 替换指定段落文本 |
+| `POST` | `/api/word/replace-range` | 按字符区间替换正文 |
+| `POST` | `/api/word/replace` | 文档查找替换 |
+| `POST` | `/api/word/delete-para` | 删除指定段落 |
+| `POST` | `/api/word/heading` | 插入标题段落 |
+| `POST` | `/api/word/smart-fill` | 模板占位字段智能填槽 |
+| `POST` | `/api/word/lists` | 列表编号查看/应用/移除 |
+| `POST` | `/api/word/table` | 插入原生表格（支持三线表） |
+| `POST` | `/api/word/table-read` | 读取指定表格内容 |
+| `POST` | `/api/word/table-manage` | 表格编辑（读写单元格/合并/列宽/样式/排序/删除） |
+| `POST` | `/api/word/bookmarks` | 书签管理 |
+| `POST` | `/api/word/image` | 插入图片 |
+| `POST` | `/api/word/hyperlinks` | 超链接管理 |
+| `POST` | `/api/word/notes` | 脚注/尾注管理 |
+| `POST` | `/api/word/captions` | 题注管理 |
+| `POST` | `/api/word/format` | 批量段落排版 |
+| `POST` | `/api/word/format-text` | 行内字符格式设置 |
+| `POST` | `/api/word/copy-format` | 格式刷复制格式 |
+| `POST` | `/api/word/preset` | 套用文档排版预设 |
+| `POST` | `/api/word/thesis` | 学术论文专项排版 |
+| `POST` | `/api/word/page-setup` | 页面设置（纸张/边距/分栏） |
+| `POST` | `/api/word/header-footer` | 页眉/页脚设置 |
+| `POST` | `/api/word/break` | 插入分页/分栏/分节符 |
+| `POST` | `/api/word/toc` | 目录域插入/刷新/检视 |
+| `POST` | `/api/word/update-fields` | 刷新全文域 |
+| `POST` | `/api/word/proofread` | 本地中文校对与自动修复 |
+| `POST` | `/api/word/track-changes` | 修订模式开关与接受/拒绝 |
+| `POST` | `/api/word/comments` | 批注增删查 |
+| `POST` | `/api/word/audit` | 文档全面体检 |
+
+### 配置、日志、会话、存档与模型代理（8）
+
+| 方法 | 路径 | 鉴权 | 说明 |
+|---|---|---|---|
+| `GET` | `/config` | 免鉴权（脱敏） | 读取面板配置（API Key 与 Token 已脱敏） |
+| `POST` | `/config` | 需 Token | 保存面板配置（支持字段校验与密钥保留） |
+| `POST` | `/log` | 需 Token | 面板上报错误与工具耗时日志 |
+| `GET` | `/api/sessions` | 需 Token | 会话列表（`?id=xxx` 取单个会话全文） |
+| `POST` | `/api/sessions` | 需 Token | 会话保存/归档/改名/删除/切换 |
+| `GET` | `/api/checkpoints` | 需 Token | 存档中心列表（支持 `?doc=&kind=sheet\|word` 或 `?id=xxx`） |
+| `POST` | `/api/checkpoints` | 需 Token | 存档中心写入（`save`/`update`/`delete`/`clear`） |
+| `POST` | `/llm/chat` | 需 Token | LLM 代理（支持 SSE 流式、SSRF 防护与 `useSavedKey` 同源校验） |

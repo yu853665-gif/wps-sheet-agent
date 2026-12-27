@@ -29,10 +29,15 @@ if errorlevel 1 (
 )
 
 call node server\daemon.js stop --port %PORT%
+set "RC=%errorlevel%"
 echo.
-echo   The service is stopped and will NOT auto-restart.
+if "%RC%"=="0" (
+    echo   The service is stopped and will NOT auto-restart.
+) else (
+    echo   [WARN] Stop exited with code %RC%.
+)
 echo   - Start again anytime : double-click start.bat
 echo   - Disable logon start : setup-task.bat --remove
 echo.
 if "%NO_PAUSE%"=="0" pause
-exit /b 0
+exit /b %RC%

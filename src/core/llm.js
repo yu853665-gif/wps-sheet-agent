@@ -9,6 +9,7 @@
 export const DEFAULT_LLM_CONFIG = {
     baseUrl: 'https://api.openai.com/v1',
     apiKey: '',
+    hasApiKey: false,
     model: 'gpt-4o-mini',
     temperature: 0.2,
     /*
@@ -255,51 +256,185 @@ function retryableBadRequestBody(body, status, text) {
     return null
 }
 
+/** 判断是否有可用密钥（显式明文 Key，或走本地代理使用服务端托管 Key）。 */
+function hasUsableKey(cfg) {
+    return Boolean(cfg.apiKey || (cfg.hasApiKey && proxyUrl(cfg)))
+}
+
+/** 构造结构化 LLM 错误（保留 HTTP status / code / retryable / fromUpstream / retryAfterMs）。 */
+export function makeLlmError(message, meta = {}) {
+    const err = new Error(message)
+    const status = Number(meta.status) || 0
+    err.status = status
+    err.code = meta.code || (
+        status === 429 ? 'ERATELIMIT'
+            : (status === 401 || status === 403) ? 'EAUTH'
+                : (status === 408 || status === 504) ? 'ETIMEOUT'
+                    : status >= 500 ? 'EUPSTREAM'
+                        : status >= 400 ? 'EBADREQUEST'
+                            : 'ENETWORK'
+    )
+    err.retryable = meta.retryable !== undefined
+        ? !!meta.retryable
+        : (status === 429 || status === 408 || status === 500 || status === 502 || status === 503 || status === 504 || status === 0)
+    err.fromUpstream = !!meta.fromUpstream
+    if (meta.retryAfterMs !== undefined && Number(meta.retryAfterMs) > 0) {
+        err.retryAfterMs = Number(meta.retryAfterMs)
+    }
+    return err
+}
+
+function isRetryableHttpStatus(status) {
+    return status === 429 || status === 500 || status === 502 || status === 503 || status === 504
+}
+
+function parseRetryAfterMs(headerVal) {
+    if (!headerVal) return 0
+    const raw = String(headerVal).trim()
+    if (!raw) return 0
+    if (/^\d+(?:\.\d+)?$/.test(raw)) {
+        return Math.min(10000, Math.max(0, Math.round(Number(raw) * 1000)))
+    }
+    const ts = Date.parse(raw)
+    if (Number.isFinite(ts)) {
+        return Math.min(10000, Math.max(0, ts - Date.now()))
+    }
+    return 0
+}
+
+function sleepWithAbort(ms, signal) {
+    return new Promise((resolve, reject) => {
+        if (signal?.aborted) {
+            const abortErr = new Error('已取消')
+            abortErr.name = 'AbortError'
+            abortErr.code = 'EABORT'
+            abortErr.retryable = false
+            return reject(abortErr)
+        }
+        const timer = setTimeout(() => {
+            if (signal) signal.removeEventListener('abort', onAbort)
+            resolve()
+        }, Math.max(0, ms))
+        const onAbort = () => {
+            clearTimeout(timer)
+            const abortErr = new Error('已取消')
+            abortErr.name = 'AbortError'
+            abortErr.code = 'EABORT'
+            abortErr.retryable = false
+            reject(abortErr)
+        }
+        if (signal) signal.addEventListener('abort', onAbort, { once: true })
+    })
+}
+
+function computeBackoffMs(attempt, retryBaseMs, retryAfterMs) {
+    if (retryAfterMs > 0) return Math.min(8000, retryAfterMs)
+    const jitter = 0.85 + Math.random() * 0.3
+    return Math.min(8000, Math.round(retryBaseMs * Math.pow(2, attempt) * jitter))
+}
+
 async function requestCompletion(cfg, body, signal) {
     const proxy = proxyUrl(cfg)
-    let failure = null
+    const maxRetries = Number.isInteger(cfg.maxRetries) && cfg.maxRetries >= 0
+        ? Math.min(cfg.maxRetries, 5)
+        : 2
+    const retryBaseMs = Number.isFinite(Number(cfg.retryBaseMs)) && Number(cfg.retryBaseMs) >= 0
+        ? Number(cfg.retryBaseMs)
+        : 800
 
-    if (proxy) {
-        try {
-            const res = await fetch(proxy, {
-                method: 'POST',
-                headers: buildHeaders(cfg, true),
-                body: JSON.stringify({ ...body, baseUrl: cfg.baseUrl, apiKey: cfg.apiKey, session: LLM_SESSION_ID }),
-                signal
-            })
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        let failure = null
+        let fallbackToDirect = false
+
+        if (proxy) {
+            const useSavedKey = !cfg.apiKey && !!cfg.hasApiKey
+            try {
+                const reqPayload = useSavedKey
+                    ? { ...body, baseUrl: cfg.baseUrl, useSavedKey: true, session: LLM_SESSION_ID }
+                    : { ...body, baseUrl: cfg.baseUrl, apiKey: cfg.apiKey, session: LLM_SESSION_ID }
+                const res = await fetch(proxy, {
+                    method: 'POST',
+                    headers: buildHeaders(cfg, true),
+                    body: JSON.stringify(reqPayload),
+                    signal
+                })
+                if (res.ok) return res
+                const text = await res.text().catch(() => '')
+                const degraded = retryableBadRequestBody(body, res.status, text)
+                if (degraded) return requestCompletion(cfg, degraded, signal)
+                const fromUpstream = res.headers?.get?.('x-llm-proxy-upstream') === '1'
+                const retryAfterMs = parseRetryAfterMs(res.headers?.get?.('retry-after'))
+                failure = { status: res.status, message: text.slice(0, 500), fromUpstream, retryAfterMs }
+            } catch (e) {
+                // 用户主动停止、或已经超时：都不要当作「代理不可用」再回落一次
+                if (signal?.aborted) throw e
+                failure = { status: 0, message: `代理不可用：${e?.message || e}`, fromUpstream: false, retryAfterMs: 0 }
+            }
+
+            // 上游真实返回的 5xx 不应误判为「本地代理不可用」而回落直连 CORS；
+            // 使用服务端托管密钥（无本地明文 apiKey）时同样禁止直连。
+            const canFallbackDirect = !!cfg.apiKey && !failure.fromUpstream &&
+                (!failure.status || failure.status >= 500 || failure.status === 404) &&
+                cfg.fallbackDirect !== false
+            if (canFallbackDirect) {
+                fallbackToDirect = true
+            } else if (failure.fromUpstream && isRetryableHttpStatus(failure.status) && attempt < maxRetries && !signal?.aborted) {
+                const delay = computeBackoffMs(attempt, retryBaseMs, failure.retryAfterMs)
+                lastLimitNote = `上游返回 HTTP ${failure.status}，已自动退避重试（第 ${attempt + 1}/${maxRetries} 次）`
+                await sleepWithAbort(delay, signal)
+                continue
+            } else {
+                throw makeLlmError(`LLM 请求失败（${failure.status || '网络'}）：${failure.message}`, {
+                    status: failure.status,
+                    fromUpstream: failure.fromUpstream,
+                    retryAfterMs: failure.retryAfterMs
+                })
+            }
+        }
+
+        if (!proxy || fallbackToDirect) {
+            let res
+            try {
+                res = await fetch(endpoint(cfg.baseUrl, '/chat/completions'), {
+                    method: 'POST',
+                    headers: buildHeaders(cfg, false),
+                    body: JSON.stringify(body),
+                    signal
+                })
+            } catch (e) {
+                if (signal?.aborted) throw e
+                if (attempt < maxRetries) {
+                    const delay = computeBackoffMs(attempt, retryBaseMs, 0)
+                    lastLimitNote = `LLM 网络连接异常，已自动退避重试（第 ${attempt + 1}/${maxRetries} 次）`
+                    await sleepWithAbort(delay, signal)
+                    continue
+                }
+                throw makeLlmError(`LLM 网络请求失败：${e?.message || e}`, {
+                    status: 0,
+                    code: 'ENETWORK',
+                    retryable: true
+                })
+            }
             if (res.ok) return res
             const text = await res.text().catch(() => '')
             const degraded = retryableBadRequestBody(body, res.status, text)
             if (degraded) return requestCompletion(cfg, degraded, signal)
-            const fromUpstream = res.headers?.get?.('x-llm-proxy-upstream') === '1'
-            failure = { status: res.status, message: text.slice(0, 500), fromUpstream }
-        } catch (e) {
-            // 用户主动停止、或已经超时：都不要当作「代理不可用」再回落一次
-            if (signal?.aborted) throw e
-            failure = { status: 0, message: `代理不可用：${e?.message || e}`, fromUpstream: false }
-        }
-
-        // 上游真实返回的 5xx 不应误判为「本地代理不可用」而回落直连 CORS
-        const retryable = !failure.fromUpstream && (!failure.status || failure.status >= 500 || failure.status === 404)
-        if (!retryable || cfg.fallbackDirect === false) {
-            throw new Error(`LLM 请求失败（${failure.status || '网络'}）：${failure.message}`)
+            const retryAfterMs = parseRetryAfterMs(res.headers?.get?.('retry-after'))
+            if (isRetryableHttpStatus(res.status) && attempt < maxRetries && !signal?.aborted) {
+                const delay = computeBackoffMs(attempt, retryBaseMs, retryAfterMs)
+                lastLimitNote = `上游返回 HTTP ${res.status}，已自动退避重试（第 ${attempt + 1}/${maxRetries} 次）`
+                await sleepWithAbort(delay, signal)
+                continue
+            }
+            const hint = proxy ? '（代理与直连均失败；直连常被服务商 CORS 拦截）' : ''
+            throw makeLlmError(`LLM 请求失败（${res.status}）：${text.slice(0, 500)}${hint}`, {
+                status: res.status,
+                fromUpstream: true,
+                retryAfterMs
+            })
         }
     }
-
-    const res = await fetch(endpoint(cfg.baseUrl, '/chat/completions'), {
-        method: 'POST',
-        headers: buildHeaders(cfg, false),
-        body: JSON.stringify(body),
-        signal
-    })
-    if (!res.ok) {
-        const text = await res.text().catch(() => '')
-        const degraded = retryableBadRequestBody(body, res.status, text)
-        if (degraded) return requestCompletion(cfg, degraded, signal)
-        const hint = proxy ? '（代理与直连均失败；直连常被服务商 CORS 拦截）' : ''
-        throw new Error(`LLM 请求失败（${res.status}）：${text.slice(0, 500)}${hint}`)
-    }
-    return res
+    throw makeLlmError('LLM 请求重试耗尽', { status: 0, code: 'ENETWORK', retryable: true })
 }
 
 /**
@@ -482,7 +617,9 @@ export function createThinkTagSplitter({ onReasoning, onText } = {}) {
 export async function chatCompletion(opt) {
     const { config, messages, tools, signal } = opt
     const cfg = { ...DEFAULT_LLM_CONFIG, ...(config || {}) }
-    if (!cfg.apiKey) throw new Error('未配置 API Key，请先在设置中填写')
+    if (!hasUsableKey(cfg)) {
+        throw makeLlmError('未配置 API Key，请先在设置中填写', { status: 401, code: 'ENOKEY', retryable: false })
+    }
 
     const body = applyReasoningParams({
         model: cfg.model,
@@ -522,7 +659,9 @@ export async function chatCompletion(opt) {
         }
         return data
     } catch (e) {
-        if (guard.timedOut) throw new Error(timeoutMessage('first', wait))
+        if (guard.timedOut) {
+            throw makeLlmError(timeoutMessage('first', wait), { status: 408, code: 'ETIMEOUT', retryable: true })
+        }
         throw e
     } finally {
         guard.done()
@@ -541,7 +680,9 @@ export async function chatCompletion(opt) {
 export async function chatCompletionStream(opt) {
     const { config, messages, tools, signal, onText, onToolCall, onReasoning } = opt
     const cfg = { ...DEFAULT_LLM_CONFIG, ...(config || {}) }
-    if (!cfg.apiKey) throw new Error('未配置 API Key，请先在设置中填写')
+    if (!hasUsableKey(cfg)) {
+        throw makeLlmError('未配置 API Key，请先在设置中填写', { status: 401, code: 'ENOKEY', retryable: false })
+    }
 
     const body = applyReasoningParams({
         model: cfg.model,
@@ -565,7 +706,9 @@ export async function chatCompletionStream(opt) {
         res = await requestCompletion(cfg, body, guard.signal)
     } catch (e) {
         guard.done()
-        if (guard.timedOut) throw new Error(timeoutMessage('first', wait))
+        if (guard.timedOut) {
+            throw makeLlmError(timeoutMessage('first', wait), { status: 408, code: 'ETIMEOUT', retryable: true })
+        }
         throw e
     }
     if (!res.body) {
@@ -683,10 +826,12 @@ export async function chatCompletionStream(opt) {
         }
     }
 
+    let streamDone = false
     try {
         while (true) {
             const { value, done } = await reader.read()
             if (done) {
+                streamDone = true
                 const tail = decoder.decode()
                 if (tail) buffer = (buffer + tail).replace(/\r\n/g, '\n')
                 break
@@ -707,9 +852,15 @@ export async function chatCompletionStream(opt) {
         }
         thinkSplitter.flush()
     } catch (e) {
-        if (guard.timedOut) throw new Error(timeoutMessage('idle', idle))
+        if (guard.timedOut) {
+            throw makeLlmError(timeoutMessage('idle', idle), { status: 408, code: 'ETIMEOUT', retryable: true })
+        }
         throw e
     } finally {
+        if (!streamDone) {
+            try { await reader.cancel() } catch { /* ignore */ }
+        }
+        try { reader.releaseLock() } catch { /* ignore */ }
         guard.done()
     }
 

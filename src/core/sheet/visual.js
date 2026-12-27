@@ -19,7 +19,8 @@ import {
     colToNum, numToCol, parseTarget, range, rangeBounds, sheet, sheetIn, sheetNames, sheetOrCreateIn,
     usedBounds, workbook
 } from './base.js'
-import { read, round3, toNumberish } from './read.js'
+import { read } from './read.js'
+import { round3, toNumberish } from './profile.js'
 import { autoFit, format, toBgr, write } from './write.js'
 
 const CHART_TYPES = new Map([

@@ -8,6 +8,7 @@ import {
     boxAddr, cellAt, cellRef, codedError, isBlankValue, range, rangeBounds, readMatrix,
     sheet, sheetIn, sheetListText, sheetName, sheetNames, shrinkToUsed, splitBackups, workbook
 } from './base.js'
+import { createRecoveryCatchTracker } from '../common.js'
 
 /** 现代动态数组函数：在 WPS 365 / Excel 365 里必须经 Range.Formula2 写入，用 .Formula 会被静默改写成 @ 隐式交集导致无法溢出。 */
 const DYNAMIC_ARRAY_FN_RE = /\b(?:FILTER|VSTACK|HSTACK|LET|UNIQUE|SORT|SORTBY|SEQUENCE|XLOOKUP|XMATCH|TOCOL|TOROW|WRAPROWS|WRAPCOLS|TAKE|DROP|CHOOSECOLS|CHOOSEROWS|EXPAND)\s*\(/i
@@ -638,6 +639,7 @@ export function backupMetaOf(name) {
 export function restoreBackup(opt = {}) {
     const wb = bookByName(opt.book) || workbook()
     if (!wb) throw codedError('ENOWB', '当前没有打开的表格文档')
+    const catchTracker = createRecoveryCatchTracker()
 
     /*
      * 先验表存在。
@@ -879,10 +881,10 @@ export function restoreBackup(opt = {}) {
                             const origV = after && after[i] ? after[i][j] : null
                             if (typeof origF === 'string' && origF.trimStart().startsWith('=')) {
                                 if (!hasDynamicArrayFn(origF)) {
-                                    try { setCellFormulaSmart(cellAt(t.ws, absR, absC), origF) } catch { /* ignore */ }
+                                    try { setCellFormulaSmart(cellAt(t.ws, absR, absC), origF) } catch (eF) { catchTracker.record(`restoreFormula(${absR},${absC})`, eF) }
                                 }
                             } else if (!isBlankValue(origV) && j < expectedDynamic.reduce((m, d) => Math.min(m, (Number(d.col) || tb.col1) - tb.col1), sCols)) {
-                                try { cellAt(t.ws, absR, absC).Value2 = origV } catch { /* ignore */ }
+                                try { cellAt(t.ws, absR, absC).Value2 = origV } catch (eV) { catchTracker.record(`restoreValue(${absR},${absC})`, eV) }
                             }
                         }
                     }
@@ -891,7 +893,9 @@ export function restoreBackup(opt = {}) {
             for (const d of expectedDynamic) {
                 try {
                     setCellFormulaSmart(t.ws.Range(d.cell), d.formula)
-                } catch { /* ignore */ }
+                } catch (eD) {
+                    catchTracker.record(`restoreDynamic(${d.cell})`, eD)
+                }
             }
         }
         for (const d of expectedDynamic) {
@@ -1012,7 +1016,8 @@ export function restoreBackup(opt = {}) {
         } : {}),
         note: formulaWarning
             ? `已把「${name}」的 ${srcAddr} 写回 ${to}，但存在公式/联动降级告警（见 formulaWarning）。备份表仍在，请核对后再清理。`
-            : `已把「${name}」的 ${srcAddr} 写回 ${to}${dynamicFormulasRestored ? `（已保留 ${dynamicFormulasRestored} 个动态联动公式）` : ''}。备份表仍在，确认无误后用 cleanup_backups({keep:0,dryRun:false}) 清掉。`
+            : `已把「${name}」的 ${srcAddr} 写回 ${to}${dynamicFormulasRestored ? `（已保留 ${dynamicFormulasRestored} 个动态联动公式）` : ''}。备份表仍在，确认无误后用 cleanup_backups({keep:0,dryRun:false}) 清掉。`,
+        ...catchTracker.summary()
     }
 }
 

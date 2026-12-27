@@ -16,6 +16,7 @@ bench/_*.css
 .env
 .env.*
 agent-config.json
+server/config.json
 config.local.json
 
 # Python / OS / IDE

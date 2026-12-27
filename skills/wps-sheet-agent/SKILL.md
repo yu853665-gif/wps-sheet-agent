@@ -1,6 +1,6 @@
 ---
 name: wps-sheet-agent
-description: Operate WPS Spreadsheets safely and accurately via WpsSheetAgent (42 spreadsheet tools and local REST API), covering range read/write, formula filling, dirty-data auditing, multi-sheet reconciliation, charts, pivot tables, checkpoints, and read-only Chat guardrails.
+description: Operate WPS Spreadsheets safely and accurately via WpsSheetAgent (45 spreadsheet tools and local REST API), covering range read/write, formula filling, dirty-data auditing, multi-sheet reconciliation, charts, pivot tables, checkpoints, and read-only Chat guardrails.
 ---
 
 # WPS Sheet Agent 操作规范（SKILL）
@@ -58,7 +58,7 @@ description: Operate WPS Spreadsheets safely and accurately via WpsSheetAgent (4
 
 - `GET /health`：检查服务与 WPS 桥接状态
 - `POST /api/read` / `POST /api/write` / `POST /api/formula` / `POST /api/fill-formula`
-- `POST /api/profile` / `POST /api/audit` / `POST /api/analyze` / `POST /api/reconcile`
+- `POST /api/profile` / `POST /api/audit` / `POST /api/analyze`
 - `POST /api/chart`：创建 / 列出 / 删除图表（`action: "create" | "list" | "delete"`）
 - `POST /api/pivot`：创建原生或矩阵数据透视表（`address, rows, columns, values, target, mode`）
 - `POST /api/batch`：多步原子或批量执行

@@ -22,13 +22,14 @@ import { spawn } from 'node:child_process'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { existsSync, mkdirSync, openSync, closeSync, unlinkSync } from 'node:fs'
-import { LOG_DIR, LOG_FILE, STOP_FLAG, SUP_PID_FILE, LOCK_FILE, resolvePort } from './paths.js'
+import { LOG_DIR, LOG_FILE, STOP_FLAG, SUP_PID_FILE, LOCK_FILE, resolvePort, resolveHost } from './paths.js'
 import { readPid, isPidAlive as isAlive } from './utils.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const ROOT = join(__dirname, '..')
 
 const PORT = resolvePort()
+const HOST = resolveHost()
 
 if (!existsSync(LOG_DIR)) mkdirSync(LOG_DIR, { recursive: true })
 
@@ -51,11 +52,12 @@ if (isAlive(existingSup)) {
 // 启动的是 watchdog.js 而不是 server.js：它看住 server，挂了立刻拉起、
 // 卡死也会重启。PID 文件由 watchdog 在抢到单实例锁后自己原子写入。
 const fd = openSync(LOG_FILE, 'a')
-const child = spawn(process.execPath, [join(__dirname, 'watchdog.js'), '--port', String(PORT)], {
+const child = spawn(process.execPath, [join(__dirname, 'watchdog.js'), '--port', String(PORT), '--host', HOST], {
     detached: true,
     stdio: ['ignore', fd, fd],
     windowsHide: true,
-    cwd: ROOT
+    cwd: ROOT,
+    env: { ...process.env }
 })
 child.unref()
 // Windows 上必须等 'spawn' 事件之后再关句柄：

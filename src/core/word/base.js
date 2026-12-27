@@ -4,6 +4,10 @@
  * 严格保持 Chrome 80+ 兼容（不使用 structuredClone / replaceAll / at / Object.hasOwn）。
  */
 
+import { codedError as _codedError, isValidColor, toBgr, fromBgrToHex } from '../common.js'
+
+export { toBgr }
+
 export function app() {
     const a = typeof window !== 'undefined' ? window.Application : null
     if (!a) throw new Error('未检测到 WPS 文字宿主环境（window.Application 不存在）')
@@ -21,16 +25,7 @@ const HARD_ERROR_CODES = new Set([
  * 早期版本漏把 `extra.hint` 拼进 `err.message`，导致所有「下一步怎么改」的提示对模型完全不可见。
  */
 export function codedError(code, message, extra = {}) {
-    const raw = String(message || '')
-    const head = raw.startsWith(`[${code}]`) ? raw : `[${code}] ${raw}`
-    const fullMsg = extra.hint ? `${head}\n→ ${extra.hint}` : head
-    const err = new Error(fullMsg)
-    err.code = code
-    Object.assign(err, extra)
-    if (err.retryable === undefined && HARD_ERROR_CODES.has(code)) {
-        err.retryable = false
-    }
-    return err
+    return _codedError(code, message, extra, HARD_ERROR_CODES)
 }
 
 export function activeDoc() {
@@ -57,25 +52,6 @@ export function assertWritableDoc(doc) {
     }
 }
 
-const NAMED_COLORS = {
-    black: '000000', white: 'ffffff', red: 'ff0000', green: '008000',
-    blue: '0000ff', yellow: 'ffff00', orange: 'ffa500', purple: '800080',
-    gray: '808080', grey: '808080', navy: '000080', teal: '008080',
-    darkred: '8b0000', darkblue: '00008b', darkgreen: '006400',
-    '黑': '000000', '白': 'ffffff', '红': 'ff0000', '绿': '008000',
-    '蓝': '0000ff', '黄': 'ffff00', '灰': '808080', '橙': 'ffa500',
-    '深蓝': '1f4e78', '深红': 'c00000'
-}
-
-function isValidColor(color) {
-    if (typeof color === 'number') return Number.isFinite(color) && color >= 0 && color <= 0xffffff
-    const raw = String(color || '').trim().toLowerCase()
-    if (!raw) return false
-    if (NAMED_COLORS[raw]) return true
-    const clean = raw.replace(/^#/, '').trim()
-    return /^[0-9a-fA-F]{3}$/.test(clean) || /^[0-9a-fA-F]{6}$/.test(clean)
-}
-
 export function assertValidColor(color, label = 'color') {
     if (!isValidColor(color)) {
         throw codedError('EARGS', `无效颜色参数 ${label}="${color}"`, { hint: '请传 6 位十六进制颜色（如 #1F4E78）或常用中英文颜色名（red/blue/红/深蓝等）' })
@@ -83,32 +59,11 @@ export function assertValidColor(color, label = 'color') {
     return toBgr(color)
 }
 
-export function toBgr(color) {
-    if (typeof color === 'number' && Number.isFinite(color)) return color
-    const raw = String(color || '').trim().toLowerCase()
-    const clean = (NAMED_COLORS[raw] || raw.replace(/^#/, '')).trim()
-    if (/^[0-9a-fA-F]{3}$/.test(clean)) {
-        const exp = clean[0] + clean[0] + clean[1] + clean[1] + clean[2] + clean[2]
-        return (parseInt(exp.slice(4, 6), 16) << 16) | (parseInt(exp.slice(2, 4), 16) << 8) | parseInt(exp.slice(0, 2), 16)
-    }
-    if (!/^[0-9a-fA-F]{6}$/.test(clean)) return 0
-    return (parseInt(clean.slice(4, 6), 16) << 16) | (parseInt(clean.slice(2, 4), 16) << 8) | parseInt(clean.slice(0, 2), 16)
-}
-
 const VALID_UNITS = new Set(['pt', 'cm', 'mm', 'in', 'inch', '厘米', '毫米', '英寸'])
 export function assertValidUnit(unit, allowChar = false) {
     const u = String(unit === undefined || unit === null || unit === '' ? 'pt' : unit).toLowerCase().trim()
     if (VALID_UNITS.has(u) || (allowChar && (u === 'char' || u === '字符'))) return u
     throw codedError('EARGS', `无效单位参数 "${unit}"`, { hint: `可选 ${allowChar ? 'pt / cm / mm / inch / char' : 'pt / cm / mm / inch'}` })
-}
-
-function fromBgrToHex(bgr) {
-    if (typeof bgr !== 'number' || !Number.isFinite(bgr) || bgr < 0) return ''
-    const r = bgr & 0xff
-    const g = (bgr >> 8) & 0xff
-    const b = (bgr >> 16) & 0xff
-    const h = (v) => v.toString(16).padStart(2, '0')
-    return `#${h(r)}${h(g)}${h(b)}`.toUpperCase()
 }
 
 /** 长度单位换算为磅（pt）。支持 cm / mm / pt / inch(in)。 */

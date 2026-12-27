@@ -7,7 +7,7 @@
 /** 只读工具：事务里与 Chat 只读模式下允许安全执行。 */
 export const READ_ONLY_TOOLS = new Set([
     'read_range', 'profile_range', 'inspect_sheet', 'list_sheets',
-    'find_cells', 'locate_extent', 'last_row', 'last_column', 'calculate',
+    'find_cells', 'locate_extent', 'calculate',
     'audit_range',
     'trace_formula', 'lint_range', 'read_format', 'verify_text_claims',
     'reconcile', 'recheck', 'list_blocks'
@@ -107,8 +107,7 @@ export const TOOL_SCHEMAS = [
                     book: { type: 'string', description: '工作簿文件名；省略=当前簿' },
                     address: { type: 'string', description: '如 A2:H381' },
                     to: { type: 'string', description: '写到别处（只给左上角）；留空=原地' },
-                    createSheet: { type: 'boolean', description: '目标表不存在时新建' },
-                    backup: { type: 'boolean', description: 'false 不备份' }
+                    createSheet: { type: 'boolean', description: '目标表不存在时新建' }
                 },
                 required: ['address']
             }
@@ -177,8 +176,7 @@ export const TOOL_SCHEMAS = [
                     book: { type: 'string', description: '工作簿文件名；省略=当前簿' },
                     address: { type: 'string', description: '数据区含表头，如 A1:F5000' },
                     columns: { type: 'array', description: '判重列 ["学号"] 或 ["A","B"] 或 [1,3]，默认全部列' },
-                    header: { type: 'boolean', description: '首行是表头' },
-                    backup: { type: 'boolean', description: 'false 不备份' }
+                    header: { type: 'boolean', description: '首行是表头' }
                 },
                 required: ['address']
             }
@@ -459,8 +457,7 @@ export const TOOL_SCHEMAS = [
             parameters: {
                 type: 'object',
                 properties: {
-                    address: { type: 'string', description: '如 G2:G500' },
-                    backup: { type: 'boolean', description: '默认先备份；false 跳过' }
+                    address: { type: 'string', description: '如 G2:G500' }
                 },
                 required: ['address']
             }
@@ -625,8 +622,7 @@ export const TOOL_SCHEMAS = [
                     order: { type: 'string', enum: ['asc', 'desc'], description: '默认 asc' },
                     keys: { type: 'array', description: '多键' },
                     header: { type: 'boolean', description: 'false=无表头' },
-                    native: { type: 'boolean', description: '原生排序' },
-                    backup: { type: 'boolean', description: 'false 不备份' }
+                    native: { type: 'boolean', description: '原生排序' }
                 },
                 required: ['address']
             }
@@ -644,8 +640,7 @@ export const TOOL_SCHEMAS = [
                     address: { type: 'string', description: '定位基准，如 A5（在第 5 行处操作）' },
                     action: { type: 'string', enum: ['insert', 'delete'] },
                     axis: { type: 'string', enum: ['row', 'col'] },
-                    count: { type: 'number', description: '默认 1' },
-                    backup: { type: 'boolean', description: '删除时默认备份；false 跳过' }
+                    count: { type: 'number', description: '默认 1' }
                 },
                 required: ['address', 'action']
             }

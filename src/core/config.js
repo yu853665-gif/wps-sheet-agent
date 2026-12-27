@@ -14,6 +14,8 @@ export const DEFAULTS = {
     llm: {
         baseUrl: 'https://api.deepseek.com/v1',
         apiKey: '',
+        hasApiKey: false,
+        apiKeyMasked: '',
         model: 'deepseek-chat',
         temperature: 0.2,
         maxTokens: 16384,
@@ -29,7 +31,9 @@ export const DEFAULTS = {
     api: {
         // 桥接地址留空表示自动使用当前页面来源（同源部署）
         url: '',
-        token: ''
+        token: '',
+        hasToken: false,
+        tokenMasked: ''
     },
     contextLimit: 100000,
     // 工具轮次上限：可在设置里改，硬上限 100
@@ -136,9 +140,14 @@ function normalize(parsed) {
     const llmMerged = { ...DEFAULTS.llm, ...(p.llm || {}) }
     const eff = String(llmMerged.reasoningEffort || 'auto').toLowerCase().trim()
     llmMerged.reasoningEffort = VALID_EFFORTS.has(eff) ? eff : 'auto'
+    llmMerged.hasApiKey = !!(llmMerged.apiKey || llmMerged.hasApiKey)
+    llmMerged.apiKeyMasked = String(llmMerged.apiKeyMasked || '')
+    const apiMerged = { ...DEFAULTS.api, ...(p.api || {}) }
+    apiMerged.hasToken = !!(apiMerged.token || apiMerged.hasToken)
+    apiMerged.tokenMasked = String(apiMerged.tokenMasked || '')
     return {
         llm: llmMerged,
-        api: { ...DEFAULTS.api, ...(p.api || {}) },
+        api: apiMerged,
         contextLimit: Number(p.contextLimit) > 0 ? Number(p.contextLimit) : DEFAULTS.contextLimit,
         maxRounds: Math.min(100, Math.max(1, Math.floor(Number(p.maxRounds) || DEFAULTS.maxRounds))),
         // 只有显式 false 才算关：旧配置文件里没这个字段，必须按「开」处理
@@ -187,24 +196,29 @@ export async function loadConfigFromService() {
         const remoteApi = (remote && remote.api) || {}
 
         // 服务端还没有内容：保留本地缓存，并把它补写上去
-        const remoteHasContent = !!(remoteLlm.apiKey || remoteLlm.baseUrl)
+        const remoteHasContent = !!(remoteLlm.apiKey || remoteLlm.hasApiKey || remoteLlm.baseUrl)
         if (!remoteHasContent) {
             if (local.llm.apiKey) pushToService(local)
             return local
         }
 
-        // 以服务端为准，但空字段回落到本地缓存（避免把本地 Key 冲掉）
+        // 服务端托管密钥（GET /config 已脱敏）：清掉本地残留的明文 apiKey
+        const serverManagesKey = !!remoteLlm.hasApiKey
         const merged = normalize({
             llm: {
                 ...local.llm,
                 ...remoteLlm,
-                apiKey: remoteLlm.apiKey || local.llm.apiKey,
+                apiKey: serverManagesKey ? '' : (remoteLlm.apiKey || local.llm.apiKey),
+                hasApiKey: serverManagesKey || !!(remoteLlm.apiKey || local.llm.apiKey),
+                apiKeyMasked: remoteLlm.apiKeyMasked || local.llm.apiKeyMasked || '',
                 baseUrl: remoteLlm.baseUrl || local.llm.baseUrl
             },
             api: {
                 ...local.api,
                 ...remoteApi,
-                token: remoteApi.token || local.api.token
+                token: local.api.token || remoteApi.token || '',
+                hasToken: !!(remoteApi.hasToken || local.api.token || remoteApi.token),
+                tokenMasked: remoteApi.tokenMasked || local.api.tokenMasked || ''
             },
             contextLimit: remote.contextLimit ?? local.contextLimit,
             maxRounds: remote.maxRounds ?? local.maxRounds,
@@ -216,8 +230,8 @@ export async function loadConfigFromService() {
             customTemplates: Array.isArray(remote.customTemplates) && remote.customTemplates.length ? remote.customTemplates : local.customTemplates
         })
         writeLocal(merged)
-        // 服务端缺 Key 而本地有：补写回服务端
-        if (!remoteLlm.apiKey && merged.llm.apiKey) pushToService(merged)
+        // 服务端缺 Key 而本地有：自动迁移推到服务端托管
+        if (!serverManagesKey && !remoteLlm.apiKey && merged.llm.apiKey) pushToService(merged)
         return merged
     } catch {
         return local
@@ -226,15 +240,25 @@ export async function loadConfigFromService() {
     }
 }
 
-/** 鉴权头（token 存在配置里，仅用于已保存过的场景）。 */
-function authHeaders() {
+/** 读取运行时鉴权令牌（用户显式配置优先，其次服务端注入的同源内存令牌）。 */
+export function getRuntimeToken() {
     try {
         const cfg = loadConfig()
-        const t = cfg.api && cfg.api.token
-        return t ? { Authorization: `Bearer ${t}` } : {}
+        const t = String(cfg.api?.token || '').trim()
+        if (t) return t
+    } catch { /* ignore */ }
+    try {
+        const injected = typeof window !== 'undefined' ? window.__WPS_AGENT_TOKEN__ : (globalThis?.__WPS_AGENT_TOKEN__ || '')
+        return String(injected || '').trim()
     } catch {
-        return {}
+        return ''
     }
+}
+
+/** 鉴权头（用户配置 token 或服务端注入的内存 token）。 */
+function authHeaders() {
+    const t = getRuntimeToken()
+    return t ? { Authorization: `Bearer ${t}` } : {}
 }
 
 /** 写本地缓存。 */
@@ -254,7 +278,31 @@ async function pushToService(cfg) {
             headers: { 'Content-Type': 'application/json', ...authHeaders() },
             body: JSON.stringify(cfg)
         })
-        return res.ok
+        if (!res.ok) return false
+        try {
+            const body = await res.json()
+            const r = body && body.result ? body.result : body
+            if (r && r.hasApiKey) {
+                const cur = loadConfig()
+                if (cur.llm.apiKey === cfg.llm?.apiKey) {
+                    writeLocal(normalize({
+                        ...cur,
+                        llm: {
+                            ...cur.llm,
+                            apiKey: '',
+                            hasApiKey: true,
+                            apiKeyMasked: String(r.apiKeyMasked || cur.llm.apiKeyMasked || '')
+                        },
+                        api: {
+                            ...cur.api,
+                            hasToken: !!r.hasToken || cur.api.hasToken,
+                            tokenMasked: String(r.tokenMasked || cur.api.tokenMasked || '')
+                        }
+                    }))
+                }
+            }
+        } catch { /* ignore */ }
+        return true
     } catch {
         return false
     }

@@ -78,6 +78,13 @@ if (!/isAllowedOrigin/.test(serverSrc)) {
 if (!/new AbortController\(\)/.test(serverSrc) || !/signal:\s*ac\.signal/.test(serverSrc)) {
     errors.push('[SECURITY] server/server.js /llm/chat 缺少客户端断连 AbortController 中止上游请求')
 }
+if (!/'GET \/config':\s*async \(\) => sanitizeUserConfig\(readUserConfig\(\)\)/.test(serverSrc)) {
+    errors.push('[SECURITY] server/server.js GET /config 必须通过 sanitizeUserConfig() 脱敏返回')
+}
+const authExemptBlock = serverSrc.match(/const AUTH_EXEMPT = new Set\(\[([\s\S]*?)\]\)/)?.[1] || ''
+if (/'POST \/config'/.test(authExemptBlock)) {
+    errors.push('[SECURITY] server/server.js AUTH_EXEMPT 禁止包含 POST /config（需受 --token 保护）')
+}
 if (!/&quot;/.test(mdSrc) || !/&#39;/.test(mdSrc)) {
     errors.push('[SECURITY] src/ui/md.js escapeHtml 必须转义双引号与单引号')
 }

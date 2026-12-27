@@ -5,17 +5,15 @@
  * 超时中止与 `{ ok, result }` 解包逻辑。
  */
 
-import { serviceBase, loadConfig } from './config.js'
+import { serviceBase, getRuntimeToken } from './config.js'
 
 const DEFAULT_TIMEOUT = 8000
 
 /** 构造带可选 Bearer Token 的 JSON 请求头。 */
 export function serviceHeaders() {
     const h = { 'Content-Type': 'application/json' }
-    try {
-        const t = loadConfig().api?.token
-        if (t) h.Authorization = `Bearer ${t}`
-    } catch { /* ignore */ }
+    const t = getRuntimeToken()
+    if (t) h.Authorization = `Bearer ${t}`
     return h
 }
 

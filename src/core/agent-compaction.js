@@ -6,7 +6,7 @@
 import { ContextBudget, estimateTokens, estimateAny, truncateToolResult } from './budget.js'
 import { READ_ONLY_TOOLS } from './tool-schemas.js'
 import {
-    CHANGE_TOOLS, CONSTRAINT_RE, canonicalJson, clipLine, hardCut, isFailedResult, summarizeToolResult
+    CONSTRAINT_RE, canonicalJson, clipLine, isFailedResult, summarizeToolResult
 } from './agent-guards.js'
 
 /** 工具历史的安全上限（字符）。 */

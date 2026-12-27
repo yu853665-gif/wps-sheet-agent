@@ -550,8 +550,8 @@ console.log('\n[25] WPS Word Agent（双宿主内核 / 工具护栏 / 存档回�
 
     // 10) Word runner：read_doc 游标防重复 + batch 默认 stopOnError/禁混用/失败自动回滚 + buildDocNotice 不误报"新增表"
     const wRunner = createWordToolRunner(wordApi)
-    const r1 = await wRunner.read_doc({})
-    const r2 = await wRunner.read_doc({})
+    const r1 = await wRunner.__run('read_doc', {})
+    const r2 = await wRunner.__run('read_doc', {})
     check('word runner read_doc 重复读取未变更全文返回 alreadyInContext 而非盲目阻断',
         Array.isArray(r1.paragraphs) && r2.alreadyInContext === true)
 

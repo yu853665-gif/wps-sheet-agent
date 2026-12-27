@@ -8,6 +8,7 @@ import {
     codedError, parseTarget, range, rangeBounds, sheet, sheetIn, sheetName, truncTail, workbook
 } from './base.js'
 import { backupSourceOf, clipToUsed } from './backup.js'
+import { toBgr as _toBgr } from '../common.js'
 
 /**
  * 格式化区域。
@@ -105,15 +106,7 @@ export function format(target, fmt = {}) {
  * WPS/Excel 的 Color 属性为 BGR 顺序：0xBBGGRR
  */
 export function toBgr(hex) {
-    if (typeof hex === 'number') return hex
-    const s = String(hex).replace('#', '').trim()
-    if (!/^[0-9a-fA-F]{6}$/.test(s)) {
-        throw new Error(`非法颜色值：${hex}（应为 6 位十六进制，如 FF0000）`)
-    }
-    const r = parseInt(s.slice(0, 2), 16)
-    const g = parseInt(s.slice(2, 4), 16)
-    const b = parseInt(s.slice(4, 6), 16)
-    return (b << 16) | (g << 8) | r
+    return _toBgr(hex, { strict: true })
 }
 
 

@@ -1912,10 +1912,10 @@ console.log('\n[N] 真机第三波反馈专项回归')
         JSON.stringify({ code: insideTocErr && insideTocErr.code, insideToc: insideTocErr && insideTocErr.insideToc }))
 
     // N3: read_doc 裸读第二次返回 alreadyInContext，但 force:true 和显式 startPara/endPara 返回真实段落
-    const rn1 = await nRunner.read_doc({})
-    const rn2 = await nRunner.read_doc({})
-    const rnForce = await nRunner.read_doc({ force: true })
-    const rnRange = await nRunner.read_doc({ startPara: 1, endPara: 2 })
+    const rn1 = await nRunner.__run('read_doc', {})
+    const rn2 = await nRunner.__run('read_doc', {})
+    const rnForce = await nRunner.__run('read_doc', { force: true })
+    const rnRange = await nRunner.__run('read_doc', { startPara: 1, endPara: 2 })
     ck('N3 read_doc 裸读去重提示 force:true；force:true 与显式区间均返回正文',
         Array.isArray(rn1.paragraphs) && rn2.alreadyInContext === true && /force/.test(rn2.message || '') &&
         Array.isArray(rnForce.paragraphs) && rnForce.paragraphs.length >= 1 &&
@@ -1983,10 +1983,10 @@ console.log('\n[O] 第四波真机验收 5 项修复回归')
     }
     docO1._insertParagraphs(longLines, { position: 'end', style: '正文', level: 0 })
     const o1Runner = createWordToolRunner(wordApi)
-    const o1Res = await o1Runner.read_doc({ startPara: 1, endPara: 25 })
+    const o1Res = await o1Runner.__run('read_doc', { startPara: 1, endPara: 25 })
     const o1Json = truncateToolResult(o1Res, { maxChars: 3000 })
     const o1Parsed = JSON.parse(o1Json)
-    const o1All = await o1Runner.read_doc({ includeAll: true })
+    const o1All = await o1Runner.__run('read_doc', { includeAll: true })
     ck('O1 read_doc 经 runner 保留 _maxChars >= 12000，25 段在 truncateToolResult(3000) 下完整保留且支持 includeAll',
         o1Res._maxChars >= 12000 &&
         Array.isArray(o1Parsed.paragraphs) && o1Parsed.paragraphs.length === 25 &&
@@ -2432,7 +2432,7 @@ console.log('\n[S] 第八波全工具口径统一回归')
 
     // S3: read_doc / docInfo / audit_doc / manage_doc(stats) 四处指标完全自洽（stats 不再暴露歧义裸 bookmarks/hyperlinks）
     const sRunner = createWordToolRunner(wordApi)
-    const rdS = await sRunner.read_doc({ force: true })
+    const rdS = await sRunner.__run('read_doc', { force: true })
     const infoS = wordApi.docInfo()
     const statsS = wordApi.manageDoc({ action: 'stats' })
     ck('S3 totalChars/words/wordCount/书签/超链接口径一致且 manage_doc(stats) 移除歧义裸 bookmarks/hyperlinks',

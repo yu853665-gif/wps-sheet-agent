@@ -5,14 +5,14 @@
  * 服务没起来、dist 没构建、加载项没连接、WPS 没注册，表现都很像。
  * 这个脚本把七项检查一次跑完，逐项给出「结论 + 下一步怎么做」。
  *
- * 用法：node doctor.js
+ * 用法：node scripts/doctor.js
  */
 
 import { existsSync, readFileSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { spawnSync } from 'node:child_process'
-import { LOG_DIR, LOG_FILE, SUP_PID_FILE, resolvePort } from '../server/paths.js'
+import { LOG_DIR, LOG_FILE, SUP_PID_FILE, TOKEN_FILE, resolvePort } from '../server/paths.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const ROOT = join(__dirname, '..')
@@ -28,8 +28,18 @@ function item(name, ok, detail, fix) {
     rows.push({ name, ok, detail: detail || '', fix: ok ? '' : (fix || '') })
 }
 
+function readAuthToken() {
+    if (process.env.WPS_AGENT_TOKEN) return String(process.env.WPS_AGENT_TOKEN).trim()
+    try {
+        if (existsSync(TOKEN_FILE)) return readFileSync(TOKEN_FILE, 'utf8').trim()
+    } catch { /* ignore */ }
+    return ''
+}
+
 async function getJson(path, timeout = 8000) {
-    const res = await fetch(BASE + path, { signal: AbortSignal.timeout(timeout) })
+    const tok = readAuthToken()
+    const headers = tok ? { Authorization: `Bearer ${tok}` } : {}
+    const res = await fetch(BASE + path, { headers, signal: AbortSignal.timeout(timeout) })
     return res.json()
 }
 

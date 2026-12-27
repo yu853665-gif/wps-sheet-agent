@@ -14,15 +14,17 @@
 import http from 'node:http'
 import { spawn } from 'node:child_process'
 import { WebSocketServer } from 'ws'
-import { randomUUID } from 'node:crypto'
-import { readFileSync, existsSync, statSync, writeFileSync, mkdirSync, readdirSync, openSync, closeSync, renameSync, unlinkSync } from 'node:fs'
-import { dirname, join, extname, normalize } from 'node:path'
+import { randomUUID, randomBytes, timingSafeEqual } from 'node:crypto'
+import { readFileSync, existsSync, statSync, writeFileSync, mkdirSync, readdirSync, renameSync, unlinkSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { homedir } from 'node:os'
 import { SessionStore, sessionStoreInfo } from './sessions.js'
 import { CheckpointStore, checkpointStoreInfo } from './checkpoints.js'
-import { LOG_DIR, LOG_FILE, PID_FILE, SUP_PID_FILE, STOP_FLAG } from './paths.js'
+import { LOG_DIR, LOG_FILE, PID_FILE, SUP_PID_FILE, STOP_FLAG, TOKEN_FILE, isLoopbackHost } from './paths.js'
 import { writeJsonAtomic as writeJsonAtomicFile } from './utils.js'
+import { createStaticHandler } from './static.js'
+import { createGuardian } from './guardian.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 
@@ -125,6 +127,74 @@ const sessions = new SessionStore(DATA_DIR)
 /** 检查点存档中心存储（支持工作簿一键时间点回退）。 */
 const checkpoints = new CheckpointStore(DATA_DIR)
 
+/** 对密钥做脱敏展示，绝不向 HTTP 调用方回吐明文。 */
+export function maskSecret(raw) {
+    const s = String(raw || '').trim()
+    if (!s) return ''
+    if (s.length <= 8) return '***'
+    return `${s.slice(0, 4)}****${s.slice(-4)}`
+}
+
+/** 返回脱敏后的用户配置：清空明文 apiKey / api.token，改为下发 has* 与 *Masked。 */
+export function sanitizeUserConfig(cfg) {
+    const src = cfg && typeof cfg === 'object' ? cfg : {}
+    const out = JSON.parse(JSON.stringify(src))
+    if (out.llm && typeof out.llm === 'object') {
+        const rawKey = String(out.llm.apiKey || '').trim()
+        out.llm.apiKey = ''
+        out.llm.hasApiKey = !!rawKey
+        out.llm.apiKeyMasked = maskSecret(rawKey)
+    }
+    if (out.api && typeof out.api === 'object') {
+        const rawTok = String(out.api.token || '').trim()
+        out.api.token = ''
+        out.api.hasToken = !!rawTok
+        out.api.tokenMasked = maskSecret(rawTok)
+    }
+    return out
+}
+
+/** 合并待写入配置，保护已有密钥不被空值或脱敏占位串覆盖，并剥离展示用字段。 */
+function mergeUserConfigForSave(prev, body) {
+    const p = prev && typeof prev === 'object' ? prev : {}
+    const b = body && typeof body === 'object' ? body : {}
+    const next = JSON.parse(JSON.stringify(b))
+
+    if (next.llm && typeof next.llm === 'object') {
+        const prevKey = String(p.llm?.apiKey || '').trim()
+        const prevMask = maskSecret(prevKey)
+        const incomingKey = typeof next.llm.apiKey === 'string' ? next.llm.apiKey.trim() : ''
+        if (next.llm.clearApiKey === true) {
+            next.llm.apiKey = ''
+        } else if (incomingKey && incomingKey !== prevMask) {
+            next.llm.apiKey = incomingKey
+        } else {
+            next.llm.apiKey = prevKey
+        }
+        delete next.llm.hasApiKey
+        delete next.llm.apiKeyMasked
+        delete next.llm.clearApiKey
+    }
+
+    if (next.api && typeof next.api === 'object') {
+        const prevTok = String(p.api?.token || '').trim()
+        const prevMask = maskSecret(prevTok)
+        const incomingTok = typeof next.api.token === 'string' ? next.api.token.trim() : ''
+        if (next.api.clearToken === true) {
+            next.api.token = ''
+        } else if (incomingTok && incomingTok !== prevMask) {
+            next.api.token = incomingTok
+        } else {
+            next.api.token = prevTok
+        }
+        delete next.api.hasToken
+        delete next.api.tokenMasked
+        delete next.api.clearToken
+    }
+
+    return next
+}
+
 /** 读取持久化配置。 */
 function readUserConfig() {
     try {
@@ -166,6 +236,148 @@ export function isAllowedOrigin(origin) {
     }
 }
 
+/** 校验 POST /config 请求体 schema，拦截异常字段与非法 URL/范围。 */
+export function validateUserConfigPayload(body) {
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        const err = new Error('配置请求体必须是 JSON 对象')
+        err.status = 400
+        throw err
+    }
+    const ALLOWED_TOP = new Set([
+        'llm', 'api', 'contextLimit', 'maxRounds', 'autoOpenPane',
+        'theme', 'mode', 'confirmDestructive', 'recentModels', 'customTemplates'
+    ])
+    for (const k of Object.keys(body)) {
+        if (!ALLOWED_TOP.has(k)) {
+            const err = new Error(`不支持的配置字段：${k}`)
+            err.status = 400
+            throw err
+        }
+    }
+    if (body.llm !== undefined) {
+        if (!body.llm || typeof body.llm !== 'object' || Array.isArray(body.llm)) {
+            throw Object.assign(new Error('llm 必须是对象'), { status: 400 })
+        }
+        if (body.llm.baseUrl !== undefined && body.llm.baseUrl !== '') {
+            let u
+            try { u = new URL(String(body.llm.baseUrl)) } catch {
+                throw Object.assign(new Error('llm.baseUrl 不是合法 URL'), { status: 400 })
+            }
+            if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+                throw Object.assign(new Error('llm.baseUrl 仅支持 http/https 协议'), { status: 400 })
+            }
+        }
+        if (body.llm.apiKey !== undefined && typeof body.llm.apiKey !== 'string') {
+            throw Object.assign(new Error('llm.apiKey 必须是字符串'), { status: 400 })
+        }
+        if (body.llm.maxTokens !== undefined && (!Number.isFinite(Number(body.llm.maxTokens)) || Number(body.llm.maxTokens) < 1 || Number(body.llm.maxTokens) > 200000)) {
+            throw Object.assign(new Error('llm.maxTokens 必须在 1~200000 之间'), { status: 400 })
+        }
+    }
+    if (body.api !== undefined) {
+        if (!body.api || typeof body.api !== 'object' || Array.isArray(body.api)) {
+            throw Object.assign(new Error('api 必须是对象'), { status: 400 })
+        }
+        if (body.api.token !== undefined && typeof body.api.token !== 'string') {
+            throw Object.assign(new Error('api.token 必须是字符串'), { status: 400 })
+        }
+    }
+    if (body.contextLimit !== undefined) {
+        const n = Number(body.contextLimit)
+        if (!Number.isFinite(n) || n < 1000 || n > 2000000) {
+            throw Object.assign(new Error('contextLimit 必须在 1000~2000000 之间'), { status: 400 })
+        }
+    }
+    if (body.maxRounds !== undefined) {
+        const n = Number(body.maxRounds)
+        if (!Number.isFinite(n) || n < 1 || n > 100) {
+            throw Object.assign(new Error('maxRounds 必须在 1~100 之间'), { status: 400 })
+        }
+    }
+    if (body.theme !== undefined && !['auto', 'light', 'dark'].includes(body.theme)) {
+        throw Object.assign(new Error('theme 仅支持 auto/light/dark'), { status: 400 })
+    }
+    if (body.mode !== undefined && !['agent', 'chat'].includes(body.mode)) {
+        throw Object.assign(new Error('mode 仅支持 agent/chat'), { status: 400 })
+    }
+    if (body.recentModels !== undefined && (!Array.isArray(body.recentModels) || body.recentModels.length > 20)) {
+        throw Object.assign(new Error('recentModels 必须是长度不超过 20 的数组'), { status: 400 })
+    }
+    if (body.customTemplates !== undefined && (!Array.isArray(body.customTemplates) || body.customTemplates.length > 50)) {
+        throw Object.assign(new Error('customTemplates 必须是长度不超过 50 的数组'), { status: 400 })
+    }
+}
+
+/** 常量时间比较两个 Token，避免时序侧信道。 */
+function safeTokenEqual(a, b) {
+    const ba = Buffer.from(String(a || ''), 'utf8')
+    const bb = Buffer.from(String(b || ''), 'utf8')
+    if (!ba.length || ba.length !== bb.length) return false
+    return timingSafeEqual(ba, bb)
+}
+
+/**
+ * 校验 LLM 代理目标地址（精准 SSRF 防护）：
+ *  - 仅允许 http/https；
+ *  - 硬拦截云元数据与 link-local 地址；
+ *  - 默认拦截局域网私网 IP（WPS_AGENT_ALLOW_PRIVATE_LLM=1 可显式放行）；
+ *  - 放行本机回环（兼容 Ollama / vLLM / LM Studio），但禁止打到本服务自身端口防自递归。
+ */
+export function assertSafeLlmUrl(urlStr, ownPort = CONFIG.port) {
+    let u
+    try { u = new URL(String(urlStr)) } catch {
+        throw Object.assign(new Error(`baseUrl 不是合法 URL：${String(urlStr).slice(0, 120)}`), { status: 400 })
+    }
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+        throw Object.assign(new Error(`不支持的 baseUrl 协议：${u.protocol}（仅允许 http/https）`), { status: 400 })
+    }
+    let h = u.hostname.toLowerCase().replace(/^\[|\]$/g, '')
+    if (h.startsWith('::ffff:')) h = h.slice(7)
+
+    // 云元数据主机名与地址（始终硬拦截）
+    if (
+        h === 'metadata.google.internal' ||
+        h === 'metadata.goog' ||
+        h === '169.254.169.254' ||
+        h === '169.254.170.2' ||
+        h === 'fd00:ec2::254' ||
+        h === '0.0.0.0'
+    ) {
+        throw Object.assign(new Error(`出于安全考虑，禁止代理访问元数据/保留地址：${u.hostname}`), { status: 400 })
+    }
+
+    // link-local（IPv4 169.254/16 与 IPv6 fe80::/10）
+    if (/^169\.254\.\d+\.\d+$/.test(h) || /^fe[89ab][0-9a-f]:/i.test(h)) {
+        throw Object.assign(new Error(`出于安全考虑，禁止代理访问链路本地地址：${u.hostname}`), { status: 400 })
+    }
+
+    // 本机回环：允许本地模型（Ollama / vLLM / LM Studio），但禁止自递归访问本服务自身端口
+    const isLoopback = h === '127.0.0.1' || h === 'localhost' || h === '::1' || /^127\.\d+\.\d+\.\d+$/.test(h)
+    if (isLoopback) {
+        const effPort = u.port ? Number(u.port) : (u.protocol === 'https:' ? 443 : 80)
+        if (ownPort && effPort === Number(ownPort)) {
+            throw Object.assign(new Error(`禁止 LLM 代理回环调用本服务自身端口（${effPort}）`), { status: 400 })
+        }
+        return u
+    }
+
+    // 私网 LAN（默认拦截，可通过 WPS_AGENT_ALLOW_PRIVATE_LLM=1 显式放行内网自建模型）
+    if (process.env.WPS_AGENT_ALLOW_PRIVATE_LLM !== '1') {
+        const isPrivateV4 =
+            /^10\.\d+\.\d+\.\d+$/.test(h) ||
+            /^192\.168\.\d+\.\d+$/.test(h) ||
+            /^172\.(1[6-9]|2\d|3[01])\.\d+\.\d+$/.test(h)
+        const isPrivateV6 = /^f[cd][0-9a-f]{2}:/i.test(h)
+        if (isPrivateV4 || isPrivateV6) {
+            throw Object.assign(
+                new Error(`出于安全考虑，默认禁止代理访问私网地址：${u.hostname}（如需内网自建模型请设 WPS_AGENT_ALLOW_PRIVATE_LLM=1）`),
+                { status: 400 }
+            )
+        }
+    }
+    return u
+}
+
 /** 命令行参数解析。 */
 function parseArgs(argv) {
     const out = {}
@@ -174,13 +386,14 @@ function parseArgs(argv) {
         if (a === '--port' || a === '-p') out.port = Number(argv[++i])
         else if (a === '--token' || a === '-t') out.token = argv[++i]
         else if (a === '--host') out.host = argv[++i]
+        else if (a === '--no-auth') out.noAuth = true
     }
     return out
 }
 
 const args = parseArgs(process.argv)
 
-/** 服务配置。 */
+/** 服务配置（优先级：CLI > env > server/config.json > default）。 */
 export const CONFIG = {
     port: args.port || Number(process.env.WPS_AGENT_PORT) || 8787,
     host: args.host || process.env.WPS_AGENT_HOST || '127.0.0.1',
@@ -282,6 +495,12 @@ function dispatch(cmd, timeoutMs, targetApp = 'et') {
             const label = targetApp === 'wps' ? 'WPS 文字（Word）中打开「文档 Agent」' : 'WPS 表格中打开「表格 Agent」'
             reject(new Error(`没有已连接的 WPS 加载项。请在${label}面板以建立连接。`))
             return
+        }
+        if (pending.size >= 64) {
+            trace(false, `queue full (${pending.size})`)
+            const err = new Error('服务繁忙：等待队列已满（上限 64），请稍后重试')
+            err.status = 503
+            return reject(err)
         }
         // 加载项里的 JS 是单线程：前一个没回来，后面全在排队。
         // 「整体越来越慢」的真相往往就是这个，日志里必须能看出来。
@@ -427,8 +646,8 @@ const REST_DOC = {
     'POST /api/word/undo': 'Word 撤销最近 N 步修改',
     'POST /llm/chat': 'LLM 代理（流式 SSE，支持思考强度参数转发）',
     'POST /log': '面板上报错误日志',
-    'GET /config': '读取面板配置（API Key 已脱敏）',
-    'POST /config': '保存面板配置',
+    'GET /config': '读取面板配置（API Key 与 Token 已脱敏）',
+    'POST /config': '保存面板配置（配置 --token 时需鉴权）',
     'GET /api/version': '加载项源码指纹（热重载用）',
     'GET /admin': '本控制台',
     'GET /api/features': '功能目录（本接口）',
@@ -487,13 +706,14 @@ function sendJson(res, status, body) {
     res.end(text)
 }
 
-/** 鉴权：token 为空时不校验（仅本机监听时可用）。 */
+/** 鉴权：token 为空时不校验（仅本机监听时可用）；使用常量时间比较。 */
 function authorized(req) {
     if (!CONFIG.token) return true
-    const h = req.headers['authorization'] || ''
-    const bearer = h.startsWith('Bearer ') ? h.slice(7) : ''
-    const xToken = req.headers['x-agent-token'] || ''
-    return bearer === CONFIG.token || xToken === CONFIG.token
+    if (!req || !req.headers) return false
+    const h = String(req.headers['authorization'] || '')
+    const bearer = h.startsWith('Bearer ') ? h.slice(7).trim() : ''
+    const xToken = String(req.headers['x-agent-token'] || '').trim()
+    return safeTokenEqual(bearer, CONFIG.token) || safeTokenEqual(xToken, CONFIG.token)
 }
 
 /** 读取请求体 JSON（按 Buffer 拼接后一次性按 UTF-8 解码，严禁逐 chunk 字符串拼接以免切断多字节中文产生 \uFFFD）。 */
@@ -549,14 +769,11 @@ const RAW_ROUTES = new Set(['GET /health', 'GET /status'])
 /**
  * 免鉴权路由。
  *
- * 配置里本身就存着 token —— 如果读写配置也要 token，加载项就永远拿不到配置，
- * 形成死锁。服务只监听本机，配置又落在用户可读写的目录，鉴权在这里没有实际收益。
+ * 仅保留健康探测（未鉴权返回最小字段）、源码指纹与已脱敏的配置读取（供 ribbon.js 启动读 autoOpenPane）。
+ * 写配置、会话、存档、日志上报全部受 Bearer Token 保护。
  */
 const AUTH_EXEMPT = new Set([
-    'GET /health', 'GET /api/version',
-    'GET /config', 'POST /config', 'POST /log',
-    'GET /api/sessions', 'POST /api/sessions',
-    'GET /api/checkpoints', 'POST /api/checkpoints'
+    'GET /health', 'GET /api/version', 'GET /config', 'GET /admin'
 ])
 
 /** 需要自行接管响应（流式）的路由。 */
@@ -611,7 +828,16 @@ function readWatchdogStatus() {
  * 每个处理函数收到 (body, query) 并返回结果对象。
  */
 const ROUTES = {
-    'GET /health': async () => {
+    /** 健康检查（未鉴权仅返回最小存活状态，已鉴权返回完整诊断）。 */
+    'GET /health': async (_body, _query, _res, req) => {
+        if (CONFIG.token && !authorized(req)) {
+            return {
+                ok: true,
+                service: 'wps-sheet-agent',
+                clients: clients.size,
+                version: '1.0.1'
+            }
+        }
         const wd = readWatchdogStatus()
         return {
             ok: true,
@@ -783,9 +1009,9 @@ const ROUTES = {
     'GET /api/sheets': async () => dispatch({ op: 'list_sheets', params: {} }),
 
     /** 控制台页面（静态文件，直接从工程目录托管，不需要构建） */
-    'GET /admin': async (body, query, res) => {
+    'GET /admin': async (body, query, res, req) => {
         // 用 serveStatic 复用缓存头/路径穿越拦截；找不到就退回提示
-        if (serveStatic(res, '/admin/index.html')) return
+        if (serveStatic(req, res, '/admin/index.html')) return
         throw new Error('控制台页面缺失：admin/index.html')
     },
 
@@ -1138,10 +1364,25 @@ const ROUTES = {
         if (!Array.isArray(operations) || !operations.length) {
             throw new Error('缺少参数 operations（非空数组）')
         }
+        if (operations.length > 50) {
+            throw new Error(`batch 单次最多 50 步（收到 ${operations.length} 步），请拆分调用`)
+        }
+        // 执行前预检嵌套 batch，确保前序 0 步已执行
+        for (let i = 0; i < operations.length; i++) {
+            const item = operations[i] || {}
+            const rawPath = String(item.path || '').split('?')[0].replace(/\/+$/, '') || '/'
+            const method = String(item.method || 'POST').toUpperCase()
+            const k = `${method} ${rawPath}`
+            if (k === 'POST /api/batch' || k === 'POST /api/batch-tx') {
+                throw new Error(`batch 内不能再嵌套 batch（第 ${i + 1} 步：${k}），请把步骤平铺在 operations 里`)
+            }
+        }
         const results = []
         for (let i = 0; i < operations.length; i++) {
             const item = operations[i] || {}
-            const key = `${item.method || 'POST'} ${item.path || ''}`.trim()
+            const rawPath = String(item.path || '').split('?')[0].replace(/\/+$/, '') || '/'
+            const method = String(item.method || 'POST').toUpperCase()
+            const key = `${method} ${rawPath}`
             const handler = ROUTES[key]
             try {
                 if (!handler) throw new Error(`未知接口：${key}`)
@@ -1202,8 +1443,8 @@ const ROUTES = {
         return { logged: true }
     },
 
-    /** 读取持久化配置：面板启动时自动载入，用户不必重填。 */
-    'GET /config': async () => readUserConfig(),
+    /** 读取持久化配置（脱敏返回，绝不回吐明文 API Key 或 Token）。 */
+    'GET /config': async () => sanitizeUserConfig(readUserConfig()),
 
     /**
      * 加载项源码指纹。
@@ -1213,10 +1454,22 @@ const ROUTES = {
      */
     'GET /api/version': async () => ({ version: addonVersion() }),
 
-    /** 保存配置到磁盘。 */
+    /** 保存配置到磁盘（schema 校验 + 空密钥保留原值，支持 clearApiKey/clearToken 显式清空）。 */
     'POST /config': async (body) => {
-        writeUserConfig(body && typeof body === 'object' ? body : {})
-        return { saved: true, file: USER_CONFIG_FILE }
+        validateUserConfigPayload(body)
+        const prev = readUserConfig()
+        const next = mergeUserConfigForSave(prev, body)
+        writeUserConfig(next)
+        const rawKey = String(next.llm?.apiKey || '').trim()
+        const rawTok = String(next.api?.token || '').trim()
+        return {
+            saved: true,
+            file: USER_CONFIG_FILE,
+            hasApiKey: !!rawKey,
+            apiKeyMasked: maskSecret(rawKey),
+            hasToken: !!rawTok,
+            tokenMasked: maskSecret(rawTok)
+        }
     },
 
     /* ---------------- 会话 ---------------- */
@@ -1349,23 +1602,34 @@ const ROUTES = {
      */
     'POST /llm/chat': async (body, _query, res, req) => {
         const {
-            baseUrl, apiKey, model, messages, tools, temperature,
-            maxTokens, max_tokens, stream, reasoning_effort, enable_thinking, thinking
+            baseUrl, model, messages, tools, temperature,
+            maxTokens, max_tokens, stream, reasoning_effort, enable_thinking, thinking,
+            useSavedKey
         } = body || {}
+        let apiKey = typeof body?.apiKey === 'string' ? body.apiKey.trim() : ''
         if (!baseUrl) throw new Error('缺少参数 baseUrl')
-        if (!apiKey) throw new Error('缺少参数 apiKey')
         if (!Array.isArray(messages) || !messages.length) throw new Error('缺少参数 messages')
 
         const endpoint = `${String(baseUrl).replace(/\/+$/, '')}/chat/completions`
-        let parsedEndpoint
-        try {
-            parsedEndpoint = new URL(endpoint)
-        } catch {
-            throw new Error(`baseUrl 不是合法 URL：${String(baseUrl).slice(0, 120)}`)
+        const parsedEndpoint = assertSafeLlmUrl(endpoint, activePort)
+
+        if (!apiKey && useSavedKey === true) {
+            const savedLlm = readUserConfig()?.llm || {}
+            const savedKey = String(savedLlm.apiKey || '').trim()
+            const savedBase = String(savedLlm.baseUrl || '').trim()
+            if (!savedKey) throw new Error('缺少参数 apiKey')
+            let savedOrigin = ''
+            try {
+                savedOrigin = new URL(savedBase).origin
+            } catch {
+                throw new Error('已保存的 baseUrl 无效，拒绝使用托管密钥')
+            }
+            if (parsedEndpoint.origin !== savedOrigin) {
+                throw new Error('useSavedKey 仅允许请求已保存 baseUrl 的同源地址')
+            }
+            apiKey = savedKey
         }
-        if (parsedEndpoint.protocol !== 'http:' && parsedEndpoint.protocol !== 'https:') {
-            throw new Error(`不支持的 baseUrl 协议：${parsedEndpoint.protocol}（仅允许 http/https）`)
-        }
+        if (!apiKey) throw new Error('缺少参数 apiKey')
 
         const payload = {
             model: model || 'gpt-4o-mini',
@@ -1405,8 +1669,14 @@ const ROUTES = {
             headers['x-opencode-session'] = String(body.session || '') || LLM_SESSION_ID
         }
 
-        // 客户端断连（用户点「停止」/关闭面板）时立即中止上游 LLM 请求，不再后台白烧 token
+        // 客户端断连（用户点「停止」/关闭面板）或上游超时时立即中止上游 LLM 请求
+        const llmTimeoutMs = Math.max(1000, Number(process.env.WPS_AGENT_LLM_TIMEOUT_MS) || 120000)
         const ac = new AbortController()
+        let upstreamTimedOut = false
+        const upstreamTimer = setTimeout(() => {
+            upstreamTimedOut = true
+            try { ac.abort() } catch { /* ignore */ }
+        }, llmTimeoutMs)
         const onClientClose = () => {
             if (!res.writableEnded) {
                 try { ac.abort() } catch { /* ignore */ }
@@ -1424,6 +1694,10 @@ const ROUTES = {
                 signal: ac.signal
             })
         } catch (err) {
+            clearTimeout(upstreamTimer)
+            if (upstreamTimedOut) {
+                throw Object.assign(new Error(`上游 LLM 请求超时（${llmTimeoutMs}ms）`), { status: 504 })
+            }
             if (ac.signal.aborted) {
                 if (!res.writableEnded) res.end()
                 return { aborted: true }
@@ -1432,6 +1706,7 @@ const ROUTES = {
         }
 
         if (!upstream.ok) {
+            clearTimeout(upstreamTimer)
             const text = await upstream.text().catch(() => '')
             if (!res.headersSent) {
                 res.writeHead(upstream.status, {
@@ -1473,86 +1748,46 @@ const ROUTES = {
                     } catch { /* ignore */ }
                 }
             } finally {
+                clearTimeout(upstreamTimer)
                 if (!res.writableEnded) res.end()
             }
             return { streamed: true }
         }
 
-        // 非流式：上游 JSON 原样返回
-        const data = await upstream.json()
-        if (!res.writableEnded) sendJson(res, 200, data)
-        return { proxied: true }
-    }
-}
-
-/** 静态资源 MIME 类型。 */
-const MIME = {
-    '.html': 'text/html; charset=utf-8',
-    '.js': 'text/javascript; charset=utf-8',
-    '.mjs': 'text/javascript; charset=utf-8',
-    '.css': 'text/css; charset=utf-8',
-    '.svg': 'image/svg+xml',
-    '.png': 'image/png',
-    '.jpg': 'image/jpeg',
-    '.json': 'application/json; charset=utf-8',
-    '.xml': 'application/xml; charset=utf-8'
-}
-
-/**
- * 托管加载项静态资源。
- *
- * WPS 加载项若以 file:// 加载，会因同源策略无法 import ES 模块、也无法建立
- * WebSocket 连接。因此这里用 http:// 提供资源，让加载项与 API 同源。
- *
- * @param {object} res 响应对象
- * @param {string} pathname 请求路径
- * @returns {boolean} 是否已处理该请求
- */
-function serveStatic(res, pathname) {
-    const SRC_ROOT = join(__dirname, '..')
-    if (!existsSync(ADDON_ROOT) && !existsSync(SRC_ROOT)) return false
-
-    // 归一化并阻断路径穿越
-    let rel = normalize(pathname).replace(/\\/g, '/')
-    if (rel.includes('..')) return false
-    if (rel === '/' || rel === '') rel = '/index.html'
-
-    /**
-     * 加载项的业务模块（/src/**）优先从工程源码目录取。
-     *
-     * 为什么：以前只从 dist 托管，改完 src/ 必须 npm run build 才生效 ——
-     * 于是面板一直跑着旧代码，「修好了但现象还在」，真机调试时特别误导人
-     * （bridge.js 明明加了新操作，加载项却报「未支持的操作」）。
-     * dist 里的副本仍可用作兜底，打包产物不受影响。
-     */
-    const candidates = []
-    if (rel.startsWith('/src/') || rel.startsWith('/admin/')) candidates.push(join(SRC_ROOT, rel))
-    candidates.push(join(ADDON_ROOT, rel))
-
-    let filePath = ''
-    for (const p of candidates) {
-        if (existsSync(p) && statSync(p).isFile()) { filePath = p; break }
-    }
-    if (!filePath) {
-        // 目录则回落到 index.html
-        for (const p of candidates) {
-            if (existsSync(p) && statSync(p).isDirectory()) {
-                const idx = join(p, 'index.html')
-                if (existsSync(idx)) { filePath = idx; break }
+        // 非流式：限制响应体积上限（4 MB），防止异常上游打爆本地内存
+        const MAX_JSON_BYTES = 4 * 1024 * 1024
+        try {
+            const chunks = []
+            let total = 0
+            if (upstream.body) {
+                const reader = upstream.body.getReader()
+                while (true) {
+                    const { value, done } = await reader.read()
+                    if (done) break
+                    total += value.byteLength
+                    if (total > MAX_JSON_BYTES) {
+                        try { await reader.cancel() } catch { /* ignore */ }
+                        throw Object.assign(new Error('上游响应体积超出上限（4MB）'), { status: 502 })
+                    }
+                    chunks.push(Buffer.from(value))
+                }
             }
+            const rawText = Buffer.concat(chunks, total).toString('utf8')
+            const data = JSON.parse(rawText || '{}')
+            if (!res.writableEnded) sendJson(res, 200, data)
+            return { proxied: true }
+        } finally {
+            clearTimeout(upstreamTimer)
         }
     }
-    if (!filePath) return false
-
-    const buf = readFileSync(filePath)
-    res.writeHead(200, {
-        'Content-Type': MIME[extname(filePath).toLowerCase()] || 'application/octet-stream',
-        'Content-Length': buf.length,
-        'Cache-Control': 'no-cache'
-    })
-    res.end(buf)
-    return true
 }
+
+/** 静态资源托管（路径穿越/敏感文件/symlink 越界/本机回环令牌注入已拆至 server/static.js）。 */
+const serveStatic = createStaticHandler({
+    addonRoot: ADDON_ROOT,
+    projectRoot: PROJECT_ROOT,
+    getToken: () => CONFIG.token
+})
 
 /**
  * 统一请求处理。
@@ -1594,7 +1829,7 @@ async function handleRequest(req, res) {
     const handler = ROUTES[key]
     if (!handler) {
         // API 未命中时，尝试作为静态资源响应（加载项入口）
-        if (req.method === 'GET' && serveStatic(res, pathname)) return
+        if (req.method === 'GET' && serveStatic(req, res, pathname)) return
         sendJson(res, 404, {
             error: `未知接口：${key}`,
             available: Object.keys(ROUTES)
@@ -1618,7 +1853,7 @@ async function handleRequest(req, res) {
             return
         }
 
-        const result = await handler(body, query)
+        const result = await handler(body, query, res, req)
         // 元信息接口直接返回顶层字段，其它接口统一包一层 result
         if (RAW_ROUTES.has(key)) {
             sendJson(res, 200, result)
@@ -1641,9 +1876,17 @@ async function handleRequest(req, res) {
  * 启动
  * ------------------------------------------------------------------ */
 
+let activePort = CONFIG.port
+
 export function startServer(opt = {}) {
     const port = opt.port ?? CONFIG.port
     const host = opt.host ?? CONFIG.host
+    if (opt.token !== undefined) CONFIG.token = String(opt.token || '')
+    activePort = port
+
+    if (!isLoopbackHost(host) && !CONFIG.token) {
+        throw new Error(`拒绝在非回环地址（${host}）无鉴权启动！请通过 --token 或 WPS_AGENT_TOKEN 设置强密钥。`)
+    }
 
     /*
      * 是否占「生产 pid 槽位」。
@@ -1657,16 +1900,21 @@ export function startServer(opt = {}) {
 
     const server = http.createServer(handleRequest)
     activeHttpServer = server
-    const wss = new WebSocketServer({ server, path: '/bridge' })
+    const wss = new WebSocketServer({
+        server,
+        path: '/bridge',
+        maxPayload: 8 * 1024 * 1024,
+        verifyClient: ({ req }) => isAllowedOrigin(req.headers.origin)
+    })
 
     wss.on('connection', (ws, req) => {
         const reqUrl = new URL(req.url, 'http://localhost')
-        // 校验 token（若配置了）
+        // 校验 token（常量时间比较）
         if (CONFIG.token) {
             const t = reqUrl.searchParams.get('token')
             const h = req.headers['authorization'] || ''
-            const bearer = h.startsWith('Bearer ') ? h.slice(7) : ''
-            if (t !== CONFIG.token && bearer !== CONFIG.token) {
+            const bearer = h.startsWith('Bearer ') ? h.slice(7).trim() : ''
+            if (!safeTokenEqual(t, CONFIG.token) && !safeTokenEqual(bearer, CONFIG.token)) {
                 ws.close(4001, 'unauthorized')
                 return
             }
@@ -1762,92 +2010,19 @@ export function startServer(opt = {}) {
      *
      * 计划任务装不上（标准用户被拒）时，这条就是唯一的自愈来源。
      */
-    const SUP_PID = SUP_PID_FILE
-    let guardSpawns = 0
-    let guardFails = 0
-    let lastGuardTry = 0
-
-    function pidAlive(pid) {
-        if (!pid || pid <= 0) return false
-        try {
-            process.kill(pid, 0)
-            return true
-        } catch {
-            return false
-        }
-    }
-
-    function ensureGuardian() {
-        if (existsSync(STOP_FLAG)) return   // 用户主动停止，别再复活
-        if (!existsSync(LOG_DIR)) return    // 不是标准安装路径，不自作主张
-
-        let pid = 0
-        try {
-            pid = Number(readFileSync(SUP_PID, 'utf8').trim()) || 0
-        } catch {
-            pid = 0
-        }
-        if (pidAlive(pid)) {
-            guardSpawns = 0   // 已经在跑：重置配额，下次真掉了还能拉
-            guardFails = 0
-            lastGuardTry = 0
-            return
-        }
-
-        /*
-         * 拉起失败会重试，而不是一次不成就放弃。
-         *
-         * 真机观察：同一个 spawn 调用有时成功、有时子进程秒退（exit code 5 =
-         * 拒绝访问，多与安全软件/会话隔离有关）。早期给它设了「5 次就收手」，
-         * 结果连续几次碰上失败就永久失去自愈能力 —— 宁可慢一点，也不要停。
-         */
-        if (guardFails >= 5 && Date.now() - lastGuardTry < 60000) return   // 连败后退到每分钟一次
-        lastGuardTry = Date.now()
-        try {
-            const out = openSync(LOG_FILE, 'a')
-            // stderr 单独留档：真机出现过「拉起了但一行日志都没有」的哑死
-            let errFd = out
-            try { errFd = openSync(join(LOG_DIR, 'agent-spawn.err.log'), 'a') } catch { errFd = out }
-            const child = spawn(process.execPath, [join(__dirname, 'watchdog.js'), '--port', String(CONFIG.port)], {
-                detached: true,
-                stdio: ['ignore', out, errFd],
-                windowsHide: true,
-                cwd: PROJECT_ROOT
-            })
-            child.unref()
-            // 同 watchdog：Windows 上必须等 'spawn' 之后再关句柄，
-            // 否则子进程可能因继承不到 stdio 而秒退（exit code=5）。
-            child.on('spawn', () => {
-                try { closeSync(out) } catch { /* ignore */ }
-                if (errFd !== out) {
-                    try { closeSync(errFd) } catch { /* ignore */ }
-                }
-            })
-            child.on('error', () => {
-                try { closeSync(out) } catch { /* ignore */ }
-                if (errFd !== out) {
-                    try { closeSync(errFd) } catch { /* ignore */ }
-                }
-            })
-            guardSpawns++
-            console.log(`[guard] watchdog was missing — restarted (pid ${child.pid})`)
-            // 2.5 秒后复核：子进程若是秒退，立刻计一次失败（下一轮照常重试）
-            setTimeout(() => {
-                if (!pidAlive(child.pid)) {
-                    guardFails++
-                    console.warn(`[guard] watchdog pid ${child.pid} exited immediately (fail #${guardFails}) — will retry`)
-                } else {
-                    guardFails = 0
-                }
-            }, 2500).unref()
-        } catch (e) {
-            guardFails++
-            console.warn(`[guard] failed to restart watchdog: ${e.message}`)
-        }
-    }
-
+    /** 看门狗双向自愈守护（实现已拆至 server/guardian.js）。 */
+    const guardian = createGuardian({
+        logDir: LOG_DIR,
+        logFile: LOG_FILE,
+        supPidFile: SUP_PID_FILE,
+        stopFlag: STOP_FLAG,
+        projectRoot: PROJECT_ROOT,
+        getPort: () => CONFIG.port,
+        getHost: () => CONFIG.host,
+        getToken: () => CONFIG.token
+    })
     if (installProcessHandlers) {
-        setInterval(ensureGuardian, 20000).unref()
+        guardian.start(20000)
     }
 
     /**
@@ -1888,7 +2063,10 @@ export function startServer(opt = {}) {
         console.log(`  Addon     : http://${host}:${port}/  ${addonOk ? '' : '(not built - run npm run build)'}`)
         console.log(`  Console   : http://${host}:${port}/admin  (功能目录 / 实时操作日志)`)
         console.log(`  Bridge    : ws://${host}:${port}/bridge`)
-        console.log(`  Auth      : ${CONFIG.token ? 'enabled (Bearer Token)' : 'disabled (localhost only)'}`)
+        console.log(`  Auth      : ${CONFIG.token ? 'enabled (Bearer Token)' : 'disabled (explicit --no-auth, loopback only)'}`)
+        if (!isLoopbackHost(host)) {
+            console.log(`  [WARNING] Listening on non-loopback address (${host}). Ensure firewall rules and keep token secret!`)
+        }
         console.log('----------------------------------------------')
         console.log('  Endpoints : GET  /health | /status | /api/sheets')
         console.log('  Table ops : POST /api/read | /api/write | /api/formula')
@@ -1905,24 +2083,54 @@ export function startServer(opt = {}) {
     return { server, wss }
 }
 
-/** 读取可选的配置文件（server/config.json），支持免命令行传参。 */
+/** 读取可选的配置文件（server/config.json），优先级低于 CLI 与 env。 */
 function loadConfigFile() {
     const p = join(__dirname, 'config.json')
     if (!existsSync(p)) return
     try {
         const raw = JSON.parse(readFileSync(p, 'utf8'))
-        if (raw.port) CONFIG.port = Number(raw.port)
-        if (raw.host) CONFIG.host = raw.host
-        if (raw.token) CONFIG.token = raw.token
+        if (!args.port && !process.env.WPS_AGENT_PORT && raw.port) CONFIG.port = Number(raw.port)
+        if (!args.host && !process.env.WPS_AGENT_HOST && raw.host) CONFIG.host = raw.host
+        if (!args.token && !process.env.WPS_AGENT_TOKEN && raw.token) CONFIG.token = String(raw.token)
         console.log('[config] Loaded server/config.json')
     } catch (e) {
         console.warn('[config] Failed to read server/config.json:', e.message)
     }
 }
 
+/** 独立启动时若未配置 token，自动生成/复用持久化随机 token（agent-token，mode 0600）。 */
+function ensureStandaloneToken() {
+    if (args.noAuth || process.env.WPS_AGENT_NO_AUTH === '1') {
+        if (!isLoopbackHost(CONFIG.host)) {
+            throw new Error(`非回环地址（${CONFIG.host}）禁止使用 --no-auth`)
+        }
+        return
+    }
+    if (CONFIG.token) return
+    try {
+        if (existsSync(TOKEN_FILE)) {
+            const saved = readFileSync(TOKEN_FILE, 'utf8').trim()
+            if (saved.length >= 16) {
+                CONFIG.token = saved
+                return
+            }
+        }
+    } catch { /* fallback to generate */ }
+    const fresh = randomBytes(32).toString('hex')
+    try {
+        if (!existsSync(LOG_DIR)) mkdirSync(LOG_DIR, { recursive: true })
+        const tmp = `${TOKEN_FILE}.tmp`
+        writeFileSync(tmp, fresh, { encoding: 'utf8', mode: 0o600 })
+        renameSync(tmp, TOKEN_FILE)
+    } catch { /* 若目录只读则仅内存生效 */ }
+    CONFIG.token = fresh
+    console.log(`[auth] Generated local Bearer token -> ${TOKEN_FILE}`)
+}
+
 loadConfigFile()
 
 // 直接运行时启动服务
 if (process.argv[1] && process.argv[1].endsWith('server.js')) {
+    ensureStandaloneToken()
     startServer()
 }

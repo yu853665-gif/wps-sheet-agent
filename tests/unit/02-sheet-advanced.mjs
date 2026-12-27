@@ -406,8 +406,8 @@ console.log('\n[1zx] 信息完整性：错误归属、重试策略、参数诊�
     check('事务里可以用 createSheet 建新表',
         txOk.failed === 0 && txOk.ok === 2, JSON.stringify({ ok: txOk.ok, failed: txOk.failed, err: txOk.error }))
     check('新表确实写进去了',
-        runner2.read_range({ address: '新建汇总!A2:B2' }).values[0][1] === 90,
-        JSON.stringify(runner2.read_range({ address: '新建汇总!A2:B2' }).values))
+        (await runner2.__run('read_range', { address: '新建汇总!A2:B2' })).values[0][1] === 90,
+        JSON.stringify((await runner2.__run('read_range', { address: '新建汇总!A2:B2' })).values))
 
     const txFail = await runner2.batch({
         transaction: true,
@@ -422,8 +422,8 @@ console.log('\n[1zx] 信息完整性：错误归属、重试策略、参数诊�
     check('回滚会删掉本事务新建的表（不留半成品）',
         Array.isArray(txFail.transaction.droppedSheets) && txFail.transaction.droppedSheets.includes('二次汇总'),
         JSON.stringify(txFail.transaction.droppedSheets))
-    check('新建的表确实消失了', runner2.list_sheets().sheets.includes('二次汇总') === false,
-        JSON.stringify(runner2.list_sheets().sheets))
+    check('新建的表确实消失了', (await runner2.__run('list_sheets', {})).sheets.includes('二次汇总') === false,
+        JSON.stringify((await runner2.__run('list_sheets', {})).sheets))
 
     // ⑤ manage_sheet：add 可在 cells 事务内，delete/rename 在 cells 模式下明确拒绝（transaction:true/"full" 则支持全量回滚）
     const txAdd = await runner2.batch({
@@ -575,7 +575,7 @@ console.log('\n[1zu] 筛选、结构与参数：静默给错结论的三处')
     hApi.write('S!A1:B5', [['姓名', '分数'], ['甲', 90], ['乙', 75], ['丙', 90], ['丁', 60]])
 
     // ① 未筛选：4 行数据，不该出现 filter 字段
-    const clean = h.profile_range({ address: 'S!A1:B5' })
+    const clean = await h.__run('profile_range', { address: 'S!A1:B5' })
     check('未筛选时统计全部 4 行', clean.columns[1].filled === 4, String(clean.columns[1].filled))
     check('未筛选时不出 filter 字段', clean.filter === undefined, JSON.stringify(clean.filter))
 
@@ -586,7 +586,7 @@ console.log('\n[1zu] 筛选、结构与参数：静默给错结论的三处')
 
     // ③ 筛选后：只统计可见行，且状态可见
     await h.__run('set_filter', { address: 'S!A1:B5', field: 2, criteria: '90' })
-    const filt = h.profile_range({ address: 'S!A1:B5' })
+    const filt = await h.__run('profile_range', { address: 'S!A1:B5' })
     check('筛选后只统计可见行（4 → 2）', filt.columns[1].filled === 2, String(filt.columns[1].filled))
     check('筛选状态在 profile 里可见',
         !!filt.filter && filt.filter.active === true && filt.filter.hiddenRows === 2,
@@ -603,7 +603,7 @@ console.log('\n[1zu] 筛选、结构与参数：静默给错结论的三处')
 
     // ⑤ 删行超过数据范围：提醒但不阻止
     await h.__run('set_filter', { address: 'S!A1:B5', on: false })
-    const over = await h.__run('insert_delete', { address: 'S!A2', action: 'delete', axis: 'row', count: 99, backup: false })
+    const over = await h.__run('insert_delete', { address: 'S!A2', action: 'delete', axis: 'row', count: 99 })
     check('删行超数据范围给出 overrun 说明',
         over.overrun === true && /只有 4 行/.test(over.countNote || ''), JSON.stringify(over.countNote))
 
@@ -627,14 +627,14 @@ console.log('\n[1zu] 筛选、结构与参数：静默给错结论的三处')
     // ⑧ find：匹配路径以前完全没被覆盖（假对象 Find 是 null 桩）
     //    注意用自己写入的数据：上面 ⑤ 的删行已经把 S 表清空了
     hApi.write('S!D1:D80', Array.from({ length: 80 }, () => ['甲']))
-    const hit = h.find_cells({ address: 'S!D1:D3', what: '甲' })
+    const hit = await h.__run('find_cells', { address: 'S!D1:D3', what: '甲' })
     check('find 能真正匹配到目标', hit.found === true && hit.matches.length === 3,
         JSON.stringify(hit).slice(0, 120))
     check('find 返回的地址不带 $', /^[A-Z]+\d+$/.test(hit.matches[0].address), hit.matches[0].address)
     check('find 找不到时明确 found:false',
-        h.find_cells({ address: 'S!D1:D3', what: '丙丙' }).found === false)
+        (await h.__run('find_cells', { address: 'S!D1:D3', what: '丙丙' })).found === false)
 
-    const many = h.find_cells({ address: 'S!D1:D80', what: '甲' })
+    const many = await h.__run('find_cells', { address: 'S!D1:D80', what: '甲' })
     check('find 超出上限时明确说还有',
         many.truncated === true && many.matches.length === 50,
         JSON.stringify({ n: many.matches.length, t: many.truncated }))
@@ -1594,10 +1594,10 @@ console.log('\n[1zs] 多表广播与一站式分析')
 
     const runner2 = createToolRunner(s2)
     /* 这两个入口现在会合并「服务端落盘的登记」，因此是异步的 */
-    const lbs = await runner2.list_sheets({ blocks: true })
+    const lbs = await runner2.__run('list_sheets', { blocks: true })
     check('list_sheets({blocks:true}) 与登记簿同一份数据',
         (lbs.total || 0) > 0 && Array.isArray(lbs.blocks), JSON.stringify(lbs).slice(0, 160))
-    const lbt = await runner2.list_blocks({})
+    const lbt = await runner2.__run('list_blocks', {})
     check('list_blocks 工具入口可用',
         (lbt.total || 0) > 0 && lbt.blocks.some((x) => x.tool === 'analyze_sheet'),
         JSON.stringify(lbt.blocks?.slice(0, 2)))

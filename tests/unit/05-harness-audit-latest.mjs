@@ -896,10 +896,10 @@ console.log('\n[37] 表格图像与图表增强（manage_image / manage_chart up
             pickedTools.includes('manage_image') &&
             isReadOnlyTool('manage_image', { action: 'list' }) === true &&
             isReadOnlyTool('manage_image', {}) === true &&
-            isReadOnlyTool('manage_image', { action: 'export_range' }) === true &&
+            isReadOnlyTool('manage_image', { action: 'export_range' }) === false &&
             isReadOnlyTool('manage_image', { action: 'insert', path: 'a.png' }) === false &&
             isReadOnlyTool('manage_image', { path: 'a.png' }) === false &&
-            isReadOnlyTool('manage_chart', { action: 'export', outputPath: 'a.png' }) === true &&
+            isReadOnlyTool('manage_chart', { action: 'export', outputPath: 'a.png' }) === false &&
             isDestructiveCall('manage_image', { action: 'delete', name: 'x' }).destructive === true &&
             txImg.transaction?.mode === 'full' &&
             txImg.transaction?.rolledBack === true &&
@@ -1372,7 +1372,8 @@ console.log('\n[41] 存档中心 UTF-8 分片、坏公式修复与两阶段安�
 
         // 6) 真实 HTTP server readBody 多 chunk UTF-8 中文往返（> 180 KB 跨 64 KB 边界零 \uFFFD）
         const port41 = 19100 + Math.floor(Math.random() * 800)
-        const srv41 = spawn(process.execPath, ['server/server.js', '--port', String(port41)], {
+        const tok41 = 'tok-41-utf8-test'
+        const srv41 = spawn(process.execPath, ['server/server.js', '--port', String(port41), '--token', tok41], {
             stdio: ['ignore', 'pipe', 'pipe'],
             env: { ...process.env, WPS_AGENT_NO_GUARDIAN: '1' }
         })
@@ -1399,18 +1400,19 @@ console.log('\n[41] 存档中心 UTF-8 分片、坏公式修复与两阶段安�
                     cellCount: 4
                 }]
             }
+            const authHdr41 = { Authorization: `Bearer ${tok41}` }
             const saveRes = await fetch(`http://127.0.0.1:${port41}/api/checkpoints`, {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                headers: { 'Content-Type': 'application/json', ...authHdr41 },
                 body: JSON.stringify({ action: 'save', checkpoint: bigCp })
             })
             const saveJson = await saveRes.json()
-            const getRes = await fetch(`http://127.0.0.1:${port41}/api/checkpoints?id=cp_utf8_chunk_test`)
+            const getRes = await fetch(`http://127.0.0.1:${port41}/api/checkpoints?id=cp_utf8_chunk_test`, { headers: authHdr41 })
             const getJson = await getRes.json()
             const gotRaw = JSON.stringify(getJson)
             await fetch(`http://127.0.0.1:${port41}/api/checkpoints`, {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                headers: { 'Content-Type': 'application/json', ...authHdr41 },
                 body: JSON.stringify({ action: 'delete', id: 'cp_utf8_chunk_test' })
             })
             const gotCp = getJson.result?.checkpoint || getJson.checkpoint || getJson.result
@@ -1905,19 +1907,24 @@ console.log('\n[46] 表格 ↔ Word 双宿主协同（pull_sheet_data + word_bri
         const { default: wordApi46 } = await import('../../src/core/word.js')
         const wRunner = createWordToolRunner(wordApi46, { serviceBase: base46 })
         const chartsOut = await wRunner.__run('pull_sheet_data', { action: 'charts' }, { readOnly: true })
-        const expOut = await wRunner.__run('pull_sheet_data', { action: 'export_chart', chartName: 'SalesChart', outputPath: 'C:\\tmp\\chart.png' }, { readOnly: true })
+        const expOut = await wRunner.__run('pull_sheet_data', { action: 'export_chart', chartName: 'SalesChart', outputPath: 'C:\\tmp\\chart.png' })
+        let expRoBlocked = false
+        try {
+            await wRunner.__run('pull_sheet_data', { action: 'export_chart', chartName: 'SalesChart', outputPath: 'C:\\tmp\\chart.png' }, { readOnly: true })
+        } catch (e) { expRoBlocked = e?.code === 'EREADONLY' }
         const insOut = await wRunner.__run('pull_sheet_data', { action: 'insert_table', address: '汇总!A1:B3', caption: '成绩汇总', tableStyle: 'three_line' })
         let roBlocked = false
         try {
             await wRunner.__run('pull_sheet_data', { action: 'insert_table', address: '汇总!A1:B3' }, { readOnly: true })
         } catch (e) { roBlocked = e?.code === 'EREADONLY' }
-        check('pull_sheet_data 支持 charts/export_chart/insert_table（三线表）并在 Chat 只读模式拦截 insert_table',
+        check('pull_sheet_data 支持 charts/export_chart/insert_table（三线表）并在 Chat 只读模式拦截 export_chart/insert_table',
             isWordReadOnlyTool('pull_sheet_data', { action: 'charts' }) === true &&
+            isWordReadOnlyTool('pull_sheet_data', { action: 'export_chart' }) === false &&
             isWordReadOnlyTool('pull_sheet_data', { action: 'insert_table' }) === false &&
-            chartsOut.count === 1 && expOut.exported === true &&
+            chartsOut.count === 1 && expOut.exported === true && expRoBlocked === true &&
             insOut.inserted === true && insOut.rows === 3 && insOut.cols === 2 &&
             roBlocked === true,
-            JSON.stringify({ chartsOut, expOut, insOut, roBlocked }))
+            JSON.stringify({ chartsOut, expOut, expRoBlocked, insOut, roBlocked }))
 
         // 2) Sheet -> Word: word_bridge 动态路由、只读守卫、push_table & push_text
         installMockApplication({ force: true })
@@ -2822,6 +2829,476 @@ console.log('\n[54] 隐性降级消灭 / 跨表级联账本失效 / 分组键漂
     } finally {
         globalThis.window = prevWin54
     }
+}
+
+console.log('\n[55] 第一批安全与可信度回归（幻觉防误报、只读边界、runner 封装）')
+{
+    const { detectHallucinatedExecution } = await import('../../src/core/agent-guards.js')
+    const { isReadOnlyTool, createToolRunner } = await import('../../src/core/tools.js')
+    const { isWordReadOnlyTool, createWordToolRunner } = await import('../../src/core/word-tools.js')
+
+    // 1) 纯分析诉求 + 只读工具成功调用 + 回复含已完成/✓ 不误报幻觉
+    const hAnalysis = detectHallucinatedExecution({
+        userInput: '帮我分析并统计一下 Sheet1 各部门人数',
+        finalReply: '分析已完成 ✅，共 3 个部门。',
+        allToolCalls: [{ name: 'profile_range', args: { address: 'Sheet1' }, result: { groups: 3 } }],
+        hasAnySuccessfulWrite: false
+    })
+    check('detectHallucinatedExecution 对纯分析+成功只读工具不误报', hAnalysis.hallucinated === false, JSON.stringify(hAnalysis))
+
+    // 2) 明确写入诉求 + 无写入 + 宣称已完成仍拦截
+    const hWrite = detectHallucinatedExecution({
+        userInput: '帮我新建汇总表并写入公式',
+        finalReply: '已创建并写入完成 ✅',
+        allToolCalls: [{ name: 'read_range', args: { address: 'Sheet1!A1:B2' }, result: {} }],
+        hasAnySuccessfulWrite: false
+    })
+    check('detectHallucinatedExecution 对写入诉求无写入宣称完成仍拦截', hWrite.hallucinated === true, JSON.stringify(hWrite))
+
+    // 3) 写盘 export / export_range / export_chart 移出只读集合
+    check('manage_chart(export) 不再视为只读', isReadOnlyTool('manage_chart', { action: 'export' }) === false)
+    check('manage_image(export_range) 不再视为只读', isReadOnlyTool('manage_image', { action: 'export_range' }) === false)
+    check('pull_sheet_data(export_chart) 不再视为只读', isWordReadOnlyTool('pull_sheet_data', { action: 'export_chart' }) === false)
+    check('manage_chart(list/inspect) 仍为只读', isReadOnlyTool('manage_chart', { action: 'list' }) === true && isReadOnlyTool('manage_chart', { action: 'inspect' }) === true)
+
+    // 4) runner 不再直接展开裸 ops
+    const sr55 = createToolRunner({})
+    const wr55 = createWordToolRunner({})
+    check('Sheet/Word runner 不再暴露绕过护栏的裸 ops 方法',
+        sr55.write_range === undefined && sr55.read_range === undefined &&
+        wr55.insert_text === undefined && wr55.read_doc === undefined &&
+        typeof sr55.__run === 'function' && typeof wr55.__run === 'function')
+}
+
+/* ================================================================== *
+ * [56] Batch 2 (P1)：宣称对齐、游标回滚、LLM 重试与流取消、事务诚实、安全边界
+ * ================================================================== */
+console.log('\n[56] Batch 2 (P1) 回归验证')
+{
+    const { detectHallucinatedExecution, summarizeToolResult, buildTurnFactSummary } = await import('../../src/core/agent-guards.js')
+    const { SheetAgent } = await import('../../src/core/agent.js')
+    const { chatCompletion, chatCompletionStream } = await import('../../src/core/llm.js')
+    const { createToolRunner } = await import('../../src/core/tools.js')
+    const { createWordToolRunner } = await import('../../src/core/word-tools.js')
+    const { startServer } = await import('../../server/server.js')
+    const fs56 = await import('node:fs')
+    const path56 = await import('node:path')
+    const os56 = await import('node:os')
+
+    // 1) 宣称对象与实际成功工具对齐
+    const wroteOnly = [{ name: 'write_range', args: { address: 'A1', value: 'ok' }, result: { affected: 1 } }]
+    const hcChart = detectHallucinatedExecution({
+        userInput: '写入 A1 并创建柱状图',
+        finalReply: '已写入 A1，并已创建柱状图。',
+        allToolCalls: wroteOnly,
+        hasAnySuccessfulWrite: true
+    })
+    check('只写单元格却宣称已创建柱状图被拦截',
+        hcChart.hallucinated === true && Array.isArray(hcChart.unmatchedClaims) && hcChart.unmatchedClaims.length === 1,
+        JSON.stringify(hcChart))
+
+    const hcDel = detectHallucinatedExecution({
+        userInput: '处理工作表',
+        finalReply: '已删除工作表「临时」。',
+        allToolCalls: wroteOnly,
+        hasAnySuccessfulWrite: true
+    })
+    check('只写单元格却宣称已删除工作表被拦截', hcDel.hallucinated === true, JSON.stringify(hcDel))
+
+    const hcRestore = detectHallucinatedExecution({
+        userInput: '回退',
+        finalReply: '已还原到修改前的状态。',
+        allToolCalls: wroteOnly,
+        hasAnySuccessfulWrite: true
+    })
+    check('只写单元格却宣称已还原被拦截', hcRestore.hallucinated === true, JSON.stringify(hcRestore))
+
+    const hcToc = detectHallucinatedExecution({
+        userInput: '更新目录',
+        finalReply: '已更新目录完成。',
+        allToolCalls: [{ name: 'insert_toc', args: { action: 'inspect' }, result: { tocCount: 1 } }],
+        hasAnySuccessfulWrite: true
+    })
+    check('只调用 insert_toc(inspect) 却宣称已更新目录被拦截', hcToc.hallucinated === true, JSON.stringify(hcToc))
+
+    const hcNeg = detectHallucinatedExecution({
+        userInput: '写表',
+        finalReply: '已写入 A1，暂未创建柱状图。',
+        allToolCalls: wroteOnly,
+        hasAnySuccessfulWrite: true
+    })
+    check('否定语境「未创建柱状图」不误报', hcNeg.hallucinated === false, JSON.stringify(hcNeg))
+
+    const hcMatch = detectHallucinatedExecution({
+        userInput: '画图',
+        finalReply: '已创建柱状图。',
+        allToolCalls: [{ name: 'manage_chart', args: { action: 'create' }, result: { chartName: 'Chart1' } }],
+        hasAnySuccessfulWrite: true
+    })
+    check('实际调用 manage_chart(create) 时不误报', hcMatch.hallucinated === false, JSON.stringify(hcMatch))
+
+    // 2) 动态上下文游标提交时机 & 失败轮次回滚悬空 user 消息
+    const origFetch56 = globalThis.fetch
+    try {
+        let fetchMode = 'fail401'
+        globalThis.fetch = async () => {
+            if (fetchMode === 'fail401') {
+                return new Response('unauthorized', { status: 401 })
+            }
+            if (fetchMode === 'ok') {
+                return new Response(JSON.stringify({
+                    choices: [{ message: { role: 'assistant', content: '已完成核对。' }, finish_reason: 'stop' }],
+                    usage: { prompt_tokens: 100, completion_tokens: 20 }
+                }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+            }
+            if (fetchMode === 'toolThenFail') {
+                fetchMode = 'fail500hard'
+                return new Response(JSON.stringify({
+                    choices: [{
+                        message: {
+                            role: 'assistant',
+                            content: null,
+                            tool_calls: [{ id: 'tc1', type: 'function', function: { name: 'list_sheets', arguments: '{}' } }]
+                        },
+                        finish_reason: 'tool_calls'
+                    }]
+                }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+            }
+            return new Response('boom', { status: 500 })
+        }
+        const mockApi56 = {
+            context: () => '测试工作簿：Sheet1',
+            workbookInfo: () => ({ open: true, name: 'test.xlsx', sheets: ['Sheet1'], activeSheet: 'Sheet1' })
+        }
+        const ag56 = new SheetAgent({
+            sheetApi: mockApi56,
+            config: { apiKey: 'sk-test', baseUrl: 'https://api.example.com/v1', model: 'gpt-4o-mini', proxy: false, thinking: false, maxRetries: 0, retryBaseMs: 5 }
+        })
+        let err401 = null
+        try { await ag56.send('你好') } catch (e) { err401 = e }
+        check('round1 失败抛出带 status/code 的结构化错误', err401 && err401.status === 401 && err401.code === 'EAUTH' && err401.retryable === false, String(err401))
+        check('round1 失败时不提交动态上下文游标', ag56._lastSentCtx === '', `got=${ag56._lastSentCtx}`)
+        check('round1 无工具调用失败时回滚悬空 user 消息', ag56.budget.history.length === 0, `len=${ag56.budget.history.length}`)
+
+        fetchMode = 'ok'
+        const okRes56 = await ag56.send('你好')
+        check('round1 成功后提交动态上下文游标并保留成对历史',
+            okRes56.reply.includes('已完成核对') && ag56._lastSentCtx === '测试工作簿：Sheet1' &&
+            ag56.budget.history.length === 2 && ag56.budget.history[0].role === 'user' && ag56.budget.history[1].role === 'assistant')
+
+        fetchMode = 'toolThenFail'
+        let errMid = null
+        try { await ag56.send('列出表后再失败') } catch (e) { errMid = e }
+        const hLen = ag56.budget.history.length
+        check('工具执行后中途失败保留交替角色历史',
+            errMid && errMid.status === 500 && hLen >= 4 && ag56.budget.history[hLen - 1].role === 'assistant',
+            JSON.stringify({ status: errMid?.status, lastRole: ag56.budget.history[hLen - 1]?.role, hLen }))
+    } finally {
+        globalThis.fetch = origFetch56
+    }
+
+    // 3) LLM 429/503 退避重试 + 流式错误触发 reader.cancel()
+    try {
+        let hits = 0
+        globalThis.fetch = async () => {
+            hits++
+            if (hits === 1) return new Response('rate limit', { status: 429, headers: { 'retry-after': '0' } })
+            if (hits === 2) return new Response('unavailable', { status: 503 })
+            return new Response(JSON.stringify({
+                choices: [{ message: { role: 'assistant', content: 'retried-ok' }, finish_reason: 'stop' }]
+            }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+        }
+        const rRetry = await chatCompletion({
+            config: { apiKey: 'sk-t', baseUrl: 'https://api.example.com/v1', model: 'gpt-4o-mini', proxy: false, maxRetries: 2, retryBaseMs: 5 },
+            messages: [{ role: 'user', content: 'hi' }]
+        })
+        check('429/503 退避重试最终成功（共 3 次请求）',
+            hits === 3 && rRetry.choices?.[0]?.message?.content === 'retried-ok', `hits=${hits}`)
+
+        let cancelled = false
+        const enc = new TextEncoder()
+        const badStream = new ReadableStream({
+            start(ctrl) {
+                ctrl.enqueue(enc.encode('data: {"error":{"message":"upstream boom"}}\n\n'))
+            },
+            cancel() { cancelled = true }
+        })
+        globalThis.fetch = async () => new Response(badStream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } })
+        let streamErr = null
+        try {
+            await chatCompletionStream({
+                config: { apiKey: 'sk-t', baseUrl: 'https://api.example.com/v1', model: 'gpt-4o-mini', proxy: false, maxRetries: 0 },
+                messages: [{ role: 'user', content: 'hi' }]
+            })
+        } catch (e) { streamErr = e }
+        check('SSE 流内报错时主动触发 reader.cancel()', Boolean(streamErr) && cancelled === true, JSON.stringify({ err: String(streamErr), cancelled }))
+    } finally {
+        globalThis.fetch = origFetch56
+    }
+
+    // 4) Sheet batch 非事务诚实标注 + 嵌套预检 + backup:false 拦截
+    let step1Ran = false
+    const mockSheet56 = {
+        workbookInfo: () => ({ open: true, name: 'b.xlsx', sheets: ['Sheet1'], activeSheet: 'Sheet1' }),
+        write: () => { step1Ran = true; return { sheet: 'Sheet1', address: 'A1', affected: 1 } }
+    }
+    const sr56 = createToolRunner(mockSheet56)
+    const nonTxRes = await sr56.__run('batch', { operations: [{ tool: 'write_range', args: { address: 'Sheet1!A1', value: 'x' } }] })
+    check('Sheet batch 未开事务显式标注 transaction.enabled=false',
+        nonTxRes.transaction && nonTxRes.transaction.enabled === false && /未开启事务/.test(nonTxRes.transaction.note),
+        JSON.stringify(nonTxRes.transaction))
+    check('summarizeToolResult 对非事务 batch 显示「未开启事务」',
+        /未开启事务/.test(summarizeToolResult('batch', nonTxRes)))
+    const fs56NonTx = buildTurnFactSummary([{ name: 'batch', args: {}, result: nonTxRes }], { host: 'sheet', isMutatingCall: () => true })
+    check('buildTurnFactSummary 不把未开启事务误标为已回滚',
+        !(fs56NonTx.warnings || []).some((w) => /已回滚/.test(w)), JSON.stringify(fs56NonTx.warnings))
+
+    step1Ran = false
+    let nestSheetErr = ''
+    try {
+        await sr56.__run('batch', {
+            operations: [
+                { tool: 'write_range', args: { address: 'Sheet1!A1', value: 'x' } },
+                { tool: 'batch', args: { operations: [] } }
+            ]
+        })
+    } catch (e) { nestSheetErr = String(e.message || e) }
+    check('Sheet batch 预检拦截嵌套 batch 且前序 0 步执行',
+        /嵌套/.test(nestSheetErr) && step1Ran === false, JSON.stringify({ nestSheetErr, step1Ran }))
+
+    let backupOffErr = null
+    try {
+        await sr56.__run('sort_range', { address: 'Sheet1!A1:B3', column: 'A', backup: false })
+    } catch (e) { backupOffErr = e }
+    check('Sheet runner 拦截模型直传 backup:false',
+        backupOffErr && backupOffErr.code === 'EARGS', String(backupOffErr))
+
+    // 5) Word batch 首步半改抛错回滚 + 嵌套预检 + skipUndo 拦截
+    let cpRestored = 0
+    let wordStep1Ran = false
+    const mockWord56 = {
+        getState: () => ({ paragraphs: 3, words: 10, headingsCount: 0, tocCount: 0 }),
+        captureDocCheckpoint: () => ({ id: 'cp-56' }),
+        restoreDocCheckpoint: () => { cpRestored++; return { ok: true } },
+        pushWordUndoSnapshot: () => {},
+        invalidateDocCaches: () => {},
+        insertText: () => {
+            wordStep1Ran = true
+            throw new Error('模拟半改后抛错')
+        }
+    }
+    const wr56 = createWordToolRunner(mockWord56)
+    const wbRes = await wr56.__run('batch', { operations: [{ tool: 'insert_text', args: { text: 'hello' } }] })
+    check('Word batch 首步写操作半改抛错也触发回滚',
+        wbRes.failed === 1 && wbRes.rolledBack === true && cpRestored === 1 && wbRes.docUnchanged === true,
+        JSON.stringify({ wbRes, cpRestored }))
+
+    wordStep1Ran = false
+    let nestWordErr = ''
+    try {
+        await wr56.__run('batch', {
+            operations: [
+                { tool: 'insert_text', args: { text: 'hello' } },
+                { tool: 'batch', args: { operations: [] } }
+            ]
+        })
+    } catch (e) { nestWordErr = String(e.message || e) }
+    check('Word batch 预检拦截嵌套 batch 且前序 0 步执行',
+        /嵌套/.test(nestWordErr) && wordStep1Ran === false, JSON.stringify({ nestWordErr, wordStep1Ran }))
+
+    let skipUndoErr = null
+    try {
+        await wr56.__run('insert_text', { text: 'hi', skipUndo: true })
+    } catch (e) { skipUndoErr = e }
+    check('Word runner 拦截模型直传 skipUndo',
+        skipUndoErr && skipUndoErr.code === 'EARGS', String(skipUndoErr))
+
+    // 6) 静态托管安全（GET /admin、敏感文件、%2e%2e、symlink）与 REST /api/batch 禁嵌套
+    const tok56 = 't56-batch2-secret-token'
+    const { server: srv56 } = startServer({ port: 0, host: '127.0.0.1', token: tok56, pidFile: false })
+    await new Promise((r) => srv56.listening ? r() : srv56.once('listening', r))
+    const addr56 = srv56.address()
+    const base56 = `http://127.0.0.1:${addr56.port}`
+    const symPath = path56.join(process.cwd(), 'admin', '__tmp_sym_escape_56.txt')
+    const extTarget = path56.join(os56.tmpdir(), `wps-ext-56-${Date.now()}.txt`)
+    let symCreated = false
+    try {
+        fs56.writeFileSync(extTarget, 'secret-outside', 'utf8')
+        try {
+            fs56.symlinkSync(extTarget, symPath)
+            symCreated = true
+        } catch { /* 无权限创建 symlink 时跳过该子断言 */ }
+
+        const rAdmin = await fetch(`${base56}/admin`)
+        const adminHtml = await rAdmin.text()
+        check('GET /admin 免鉴权返回控制台 HTML 且含 nosniff 与令牌输入框',
+            rAdmin.status === 200 && rAdmin.headers.get('x-content-type-options') === 'nosniff' &&
+            adminHtml.includes('authInput') && adminHtml.includes('__WPS_AGENT_TOKEN__'),
+            `status=${rAdmin.status}`)
+
+        const rTrav = await fetch(`${base56}/%2e%2e/package.json`)
+        check('静态托管拦截 %2e%2e 编码路径穿越', rTrav.status === 404 || rTrav.status === 400, `status=${rTrav.status}`)
+
+        const rCfg = await fetch(`${base56}/server/config.json`)
+        check('静态托管拒绝敏感文件 config.json', rCfg.status === 404, `status=${rCfg.status}`)
+
+        if (symCreated) {
+            const rSym = await fetch(`${base56}/admin/__tmp_sym_escape_56.txt`)
+            check('静态托管 realpath 拦截符号链接越界读取', rSym.status === 404, `status=${rSym.status}`)
+        }
+
+        const rNestBatch = await fetch(`${base56}/api/batch`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tok56}` },
+            body: JSON.stringify({
+                operations: [{ method: 'POST', path: '/api/batch', body: { operations: [] } }]
+            })
+        })
+        const nestJson = await rNestBatch.json()
+        check('REST /api/batch 预检拒绝嵌套 /api/batch',
+            rNestBatch.status === 400 && /嵌套/.test(String(nestJson.error || '')),
+            JSON.stringify(nestJson))
+
+        const rNestTx = await fetch(`${base56}/api/batch`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tok56}` },
+            body: JSON.stringify({
+                operations: [{ method: 'POST', path: '/api/batch-tx', body: { operations: [] } }]
+            })
+        })
+        const nestTxJson = await rNestTx.json()
+        check('REST /api/batch 预检拒绝嵌套 /api/batch-tx',
+            rNestTx.status === 400 && /嵌套/.test(String(nestTxJson.error || '')),
+            JSON.stringify(nestTxJson))
+    } finally {
+        try { if (symCreated) fs56.unlinkSync(symPath) } catch { /* ignore */ }
+        try { fs56.unlinkSync(extTarget) } catch { /* ignore */ }
+        await new Promise((r) => srv56.close(r))
+    }
+}
+
+/* ================================================================== *
+ * [57] Batch 3 (P2)：工具注册表、CJK-ext/假名/韩文 token、截断兜底、共享工具与吞错诊断
+ * ================================================================== */
+console.log('\n[57] Batch 3 (P2) 可维护性与诊断回归')
+{
+    const { verifyToolRegistryConsistency, getToolMeta } = await import('../../src/core/tool-registry.js')
+    const { READ_ONLY_TOOLS } = await import('../../src/core/tool-schemas.js')
+    const { estimateTokens, truncateToolResult } = await import('../../src/core/budget.js')
+    const { SheetAgent } = await import('../../src/core/agent.js')
+    const { codedError, toBgr, fromBgrToHex, createRecoveryCatchTracker } = await import('../../src/core/common.js')
+    const { createWordToolRunner } = await import('../../src/core/word-tools.js')
+    const { restoreDocCheckpoint } = await import('../../src/core/word/doc.js')
+    const { createStaticHandler, STATIC_DENY_RE } = await import('../../server/static.js')
+    const { createGuardian } = await import('../../server/guardian.js')
+
+    // 1) 工具元数据单一真相源一致性
+    const reg = verifyToolRegistryConsistency()
+    check('工具注册表一致性校验通过（45 Sheet + 38 Word = 83，0 错误）',
+        reg.ok === true && reg.sheetCount === 45 && reg.wordCount === 38 && reg.errors.length === 0,
+        JSON.stringify(reg))
+    check('READ_ONLY_TOOLS 已移除死条目 last_row/last_column',
+        !READ_ONLY_TOOLS.has('last_row') && !READ_ONLY_TOOLS.has('last_column'))
+    check('getToolMeta 可查询双宿主元数据',
+        getToolMeta('read_range', 'sheet')?.readOnly === 'always' &&
+        getToolMeta('insert_toc', 'word')?.host === 'word')
+
+    // 2) token 估算覆盖 CJK 扩展 B、假名与韩文；切换模型重置校准系数
+    const tokExtB = estimateTokens('𠮷𠮷𠮷')
+    const tokKana = estimateTokens('こんにちはカタカナ')
+    const tokHangul = estimateTokens('안녕하세요')
+    check('estimateTokens 按码点正确权重化 CJK Ext B / 假名 / 韩文',
+        tokExtB >= 3 && tokKana >= 9 && tokHangul >= 5,
+        JSON.stringify({ tokExtB, tokKana, tokHangul }))
+
+    const ag57 = new SheetAgent({
+        sheetApi: { context: () => '', workbookInfo: () => ({ open: false }) },
+        config: { apiKey: 'sk-1', model: 'model-a' }
+    })
+    ag57.budget.calibrate(150, 100)
+    const scaleBefore = ag57.budget.tokenScale
+    ag57.setConfig({ model: 'model-b' })
+    check('切换模型自动重置 token 校准倍率',
+        scaleBefore > 1 && ag57.budget.tokenScale === 1 && ag57.budget._calibrated === false,
+        JSON.stringify({ scaleBefore, after: ag57.budget.tokenScale }))
+
+    // 3) truncateToolResult(undefined) 不抛错，极端超限兜底仍为合法 JSON
+    let undefRes = ''
+    try { undefRes = truncateToolResult(undefined) } catch (e) { undefRes = `ERR:${e.message}` }
+    check('truncateToolResult(undefined) 返回 "null" 不抛错', undefRes === 'null', undefRes)
+
+    const hugeObj = { huge: 'A'.repeat(50000) }
+    const truncatedJson = truncateToolResult(hugeObj, { maxChars: 200 })
+    let parsedOk = false
+    let parsedObj = null
+    try { parsedObj = JSON.parse(truncatedJson); parsedOk = true } catch { parsedOk = false }
+    check('极端超长结果裁剪后仍为合法 JSON 且带 truncated:true',
+        parsedOk && parsedObj && (parsedObj.truncated === true || parsedObj.huge?.includes('原长')),
+        truncatedJson.slice(0, 120))
+
+    // 4) 共享 common.js 工具
+    const errHard = codedError('EARGS', 'bad arg', { hint: 'fix it' }, new Set(['EARGS']))
+    check('common.codedError 统一前缀/hint/retryable',
+        errHard.code === 'EARGS' && errHard.retryable === false && errHard.message.includes('→ fix it'))
+    check('common.toBgr 严格/宽松模式与 fromBgrToHex 往返一致',
+        toBgr('#FF0000', { strict: true }) === 0x0000ff &&
+        toBgr('red') === 0x0000ff &&
+        fromBgrToHex(0x0000ff) === '#FF0000')
+    let strictThrew = false
+    try { toBgr('red', { strict: true }) } catch { strictThrew = true }
+    check('common.toBgr({strict:true}) 拒绝非 6 位 hex', strictThrew === true)
+
+    // 5) 关键恢复路径吞错统计器
+    const tr = createRecoveryCatchTracker(2)
+    tr.record('step1', new Error('e1'))
+    tr.record('step2', new Error('e2'))
+    tr.record('step3', new Error('e3'))
+    const trSum = tr.summary()
+    check('createRecoveryCatchTracker 统计总数并截断摘要数组',
+        trSum.swallowedErrors === 3 && trSum.restoreWarnings.length === 2, JSON.stringify(trSum))
+
+    // restoreDocCheckpoint 段落样式恢复抛错时透出 swallowedErrors / restoreWarnings
+    const prevWin57 = globalThis.window
+    try {
+        const fakePara = {
+            Range: { Start: 0, End: 4, Text: '旧文\r' },
+            get Style() { return '正文' },
+            set Style(_v) { throw new Error('COM 样式写入失败') },
+            Format: { OutlineLevel: 10 }
+        }
+        const fakeDoc = {
+            Name: 't57.docx',
+            ReadOnly: false,
+            TrackRevisions: false,
+            Paragraphs: { Count: 1, Item: () => fakePara },
+            Content: { Start: 0, End: 4, Text: '旧文\r' },
+            Tables: { Count: 0 },
+            Bookmarks: { Count: 0 },
+            Hyperlinks: { Count: 0 },
+            Sections: { Count: 0 },
+            TablesOfContents: { Count: 0 },
+            InlineShapes: { Count: 0 },
+            Revisions: { Count: 0 },
+            Range: (s, e) => ({ Start: s, End: e, Text: '旧文' })
+        }
+        globalThis.window = { Application: { ActiveDocument: fakeDoc } }
+        const rCp = restoreDocCheckpoint({
+            doc: 't57.docx',
+            items: [{ index: 1, text: '旧文', style: '自定义样式', level: 0 }]
+        })
+        check('restoreDocCheckpoint 关键恢复失败时透出 swallowedErrors 与 restoreWarnings',
+            rCp.swallowedErrors >= 1 && Array.isArray(rCp.restoreWarnings) && rCp.restoreWarnings.length >= 1,
+            JSON.stringify({ sw: rCp.swallowedErrors, rw: rCp.restoreWarnings }))
+    } finally {
+        globalThis.window = prevWin57
+    }
+
+    // 6) server/static.js 与 server/guardian.js 工厂导出可用
+    check('server/static.js 与 server/guardian.js 导出正常',
+        typeof createStaticHandler === 'function' &&
+        STATIC_DENY_RE.test('/server/config.json') &&
+        typeof createGuardian === 'function' &&
+        typeof createWordToolRunner === 'function')
 }
 
 }

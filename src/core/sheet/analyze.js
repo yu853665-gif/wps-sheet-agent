@@ -8,8 +8,11 @@ import {
     BACKUP_PREFIX, SPEC_SHEET, addrBox, ambiguousSheets, attachBook, bookByName, bookKey, bookLabel, books, cellRef, codedError, numToCol, parseTarget, range, readMatrix, sheet, sheetIn, sheetListText, sheetName, sheetNames, splitBookSheet, usedBounds, workbook
 } from './base.js'
 import {
-    find, groupSummary, read
+    find, read
 } from './read.js'
+import {
+    groupSummary
+} from './profile.js'
 import {
     backupSourceOf, write
 } from './write.js'

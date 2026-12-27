@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 生成真实规模的中国石油集团 2026 年 12 月薪酬核算总账种子工作簿（2,420 人 × 4 表 × 8 单位 × 4 板块），
-供用户在真实 WPS 表格桌面端直接打开测试与压测（与 bench/cnpc-payroll-eval.mjs 地面真值完全一致）。
+供用户在真实 WPS 表格桌面端直接打开测试与压测（与 bench/eval/cnpc-payroll-eval.mjs 地面真值完全一致）。
 """
 import os
 import openpyxl

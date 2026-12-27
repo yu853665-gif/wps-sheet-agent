@@ -7,9 +7,9 @@
  *   每处失败参数与耗时，用于系统性驱动提示词、Schema、参数容错与工具路由优化。
  *
  * 用法：
- *   node bench/small-model-eval.mjs                  # 跑全部 8 个实验表
- *   node bench/small-model-eval.mjs --only=T1,T4     # 只跑指定用例
- *   node bench/small-model-eval.mjs --out=report.json
+ *   node bench/eval/small-model-eval.mjs                  # 跑全部 8 个实验表
+ *   node bench/eval/small-model-eval.mjs --only=T1,T4     # 只跑指定用例
+ *   node bench/eval/small-model-eval.mjs --out=report.json
  */
 
 import fs from 'node:fs'

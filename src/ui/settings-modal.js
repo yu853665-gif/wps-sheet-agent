@@ -3,7 +3,7 @@
  *
  * 负责预设回填、表单读写、主题切换、连通性测试与默认设置恢复。
  */
-import { updateConfig, DEFAULTS, PRESETS, matchPreset, serviceBase } from '../core/config.js'
+import { updateConfig, DEFAULTS, PRESETS, matchPreset, serviceBase, getRuntimeToken } from '../core/config.js'
 
 export function createSettingsModal(ctx) {
     const { $, getConfig, applyConfig, chatEl, renderWelcome, toast, reportError } = ctx
@@ -59,10 +59,16 @@ export function createSettingsModal(ctx) {
         const preset = matchPreset(config.llm)
         if (cfgPreset) cfgPreset.value = preset.id
         cfgBaseUrl.value = config.llm.baseUrl
-        cfgApiKey.value = config.llm.apiKey
+        cfgApiKey.value = config.llm.apiKey || ''
+        cfgApiKey.placeholder = !config.llm.apiKey && config.llm.hasApiKey
+            ? `已保存（${config.llm.apiKeyMasked || '***'}），留空保持不变`
+            : 'sk-...'
         cfgModel.value = config.llm.model
         cfgBridgeUrl.value = config.api.url
-        cfgBridgeToken.value = config.api.token
+        cfgBridgeToken.value = config.api.token || ''
+        cfgBridgeToken.placeholder = !config.api.token && config.api.hasToken
+            ? `已保存（${config.api.tokenMasked || '***'}），留空保持不变`
+            : '留空则免鉴权'
         cfgLimit.value = config.contextLimit
         cfgMaxRounds.value = config.maxRounds
         cfgThinking.checked = config.llm.thinking !== false
@@ -80,10 +86,15 @@ export function createSettingsModal(ctx) {
     }
 
     function readForm() {
+        const cur = getConfig()
+        const inputKey = cfgApiKey.value.trim()
+        const inputTok = cfgBridgeToken.value.trim()
         return {
             llm: {
                 baseUrl: cfgBaseUrl.value.trim() || DEFAULTS.llm.baseUrl,
-                apiKey: cfgApiKey.value.trim(),
+                apiKey: inputKey,
+                hasApiKey: !!(inputKey || cur.llm?.hasApiKey),
+                apiKeyMasked: inputKey ? '' : (cur.llm?.apiKeyMasked || ''),
                 model: cfgModel.value.trim() || DEFAULTS.llm.model,
                 thinking: cfgThinking.checked,
                 reasoningEffort: cfgReasoningEffort ? (cfgReasoningEffort.value || 'auto') : 'auto',
@@ -91,7 +102,9 @@ export function createSettingsModal(ctx) {
             },
             api: {
                 url: cfgBridgeUrl.value.trim() || DEFAULTS.api.url,
-                token: cfgBridgeToken.value.trim()
+                token: inputTok,
+                hasToken: !!(inputTok || cur.api?.hasToken),
+                tokenMasked: inputTok ? '' : (cur.api?.tokenMasked || '')
             },
             contextLimit: Number(cfgLimit.value) || DEFAULTS.contextLimit,
             maxRounds: Math.min(100, Math.max(1, Math.floor(Number(cfgMaxRounds.value) || DEFAULTS.maxRounds))),
@@ -119,7 +132,9 @@ export function createSettingsModal(ctx) {
 
     async function testConnection() {
         const { llm, api } = readForm()
-        if (!llm.apiKey) {
+        const base = serviceBase()
+        const useSavedKey = !llm.apiKey && !!llm.hasApiKey && !!base
+        if (!llm.apiKey && !useSavedKey) {
             showTestResult(false, '请先填写 API Key')
             return
         }
@@ -128,18 +143,23 @@ export function createSettingsModal(ctx) {
         if (testBtn) { testBtn.disabled = true; testBtn.textContent = '测试中…' }
         showTestResult(null, '正在连接…')
         try {
-            const base = serviceBase()
             const url = base ? `${base}/llm/chat` : `${String(llm.baseUrl).replace(/\/+$/, '')}/chat/completions`
             const headers = { 'Content-Type': 'application/json' }
             if (base) {
-                const tok = String(api?.token || '').trim()
+                const tok = String(api?.token || getRuntimeToken() || '').trim()
                 if (tok) headers['X-Agent-Token'] = tok
             } else {
                 headers.Authorization = `Bearer ${llm.apiKey}`
             }
 
             const body = base
-                ? { ...llm, messages: [{ role: 'user', content: 'hi' }], maxTokens: 16, stream: false }
+                ? {
+                    ...llm,
+                    ...(useSavedKey ? { apiKey: '', useSavedKey: true } : {}),
+                    messages: [{ role: 'user', content: 'hi' }],
+                    maxTokens: 16,
+                    stream: false
+                }
                 : {
                     model: llm.model,
                     messages: [{ role: 'user', content: 'hi' }],
@@ -218,7 +238,12 @@ export function createSettingsModal(ctx) {
                 btnResetSettings.textContent = '恢复默认'
                 const config = getConfig()
                 const resetCfg = updateConfig({
-                    llm: { ...DEFAULTS.llm, apiKey: config.llm.apiKey },
+                    llm: {
+                        ...DEFAULTS.llm,
+                        apiKey: config.llm.apiKey,
+                        hasApiKey: !!config.llm.hasApiKey,
+                        apiKeyMasked: config.llm.apiKeyMasked || ''
+                    },
                     api: { ...DEFAULTS.api },
                     contextLimit: DEFAULTS.contextLimit,
                     maxRounds: DEFAULTS.maxRounds,

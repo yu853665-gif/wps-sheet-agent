@@ -9,8 +9,11 @@ import {
     ERR_RE, attachBook, bookByName, bookLabel, bookOfSheet, books, boxAddr, cellAt, cellRef, codedError, colToNum, detectSheetStructure, isBlankValue, numToCol, parseRefToken, range, rangeBounds, readMatrix, sameBookName, sheet, sheetIn, sheetName, sheetNames, shrinkToUsed, usedBounds, workbook
 } from './base.js'
 import {
-    find, profile, read
+    find, read
 } from './read.js'
+import {
+    profile
+} from './profile.js'
 
 
 /**

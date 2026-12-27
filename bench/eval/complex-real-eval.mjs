@@ -1,5 +1,5 @@
 /**
- * bench/complex-real-eval.mjs —— 极复杂真实场景小模型（qwen4-35b-a3b）端到端压力测评套件
+ * bench/eval/complex-real-eval.mjs —— 极复杂真实场景小模型（qwen4-35b-a3b）端到端压力测评套件
  *
  * 覆盖 8 个高仿真极端业务场景（6 表格 + 2 文字）：
  *   X1_wide_gradebook_link_and_charts     33列宽表《平时成绩记录表》动态联动 + 指标块 + 双图
@@ -12,8 +12,8 @@
  *   X8_word_multi_turn_table_toc_track_undo 3轮Word复杂编辑(既有目录/双表/修订/脚注/批注/删段撤销)
  *
  * 用法：
- *   node bench/complex-real-eval.mjs
- *   node bench/complex-real-eval.mjs --only=X1,X3 --verbose --out=scratch/complex-wave1.json
+ *   node bench/eval/complex-real-eval.mjs
+ *   node bench/eval/complex-real-eval.mjs --only=X1,X3 --verbose --out=scratch/complex-wave1.json
  */
 
 import fs from 'node:fs'

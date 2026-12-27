@@ -373,9 +373,14 @@ check('batch 默认出错继续并汇总',
 const btBad = await runner.batch({ operations: [{ tool: '写入数据' }] })
 check('未知工具列出可用清单', /未知工具/.test(btBad.results[0].error || '') && /read_range/.test(btBad.results[0].error || ''))
 
-// 禁止嵌套 batch
-const btNest = await runner.batch({ operations: [{ tool: 'batch', args: { operations: [] } }] })
-check('batch 禁止嵌套', /嵌套/.test(btNest.results[0].error || ''), btNest.results[0].error)
+// 禁止嵌套 batch（执行前预检拦截，前序 0 步执行）
+let btNestErr = ''
+try {
+    await runner.batch({ operations: [{ tool: 'batch', args: { operations: [] } }] })
+} catch (e) {
+    btNestErr = String(e?.message || e)
+}
+check('batch 禁止嵌套', /嵌套/.test(btNestErr), btNestErr)
 
 // Agent 走的是 runner.__run('batch')。这条路以前被「禁止嵌套」的保护误杀，
 // 表现是模型每次想批量办事都收到「batch 内不能再嵌套 batch」——只能一步步单独调。

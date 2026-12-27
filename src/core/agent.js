@@ -21,7 +21,7 @@ import {
     FactLedger, extractToolFacts, FACT_LEDGER_MAX_ENTRIES, FACT_LEDGER_CHARS
 } from './fact-ledger.js'
 import {
-    FAIL_STREAK_LIMIT, CHANGE_TOOLS, CONSTRAINT_RE,
+    FAIL_STREAK_LIMIT, CONSTRAINT_RE,
     detectHallucinatedExecution, detectReceiptContradictions,
     buildTurnFactSummary, parsePlanSteps,
     summarizeToolResult, describeChange, isFailedResult, isHardFailure,
@@ -309,8 +309,9 @@ export class SheetAgent {
         const prevModel = this.config?.model
         this.config = { ...this.config, ...(config || {}) }
         if (config && config.model && config.model !== prevModel) {
-            // 切换模型后重新探测是否为自带推理模型
+            // 切换模型后重新探测是否为自带推理模型，并重置 token 估算校准系数
             this.reasoningModel = null
+            if (typeof this.budget?.resetCalibration === 'function') this.budget.resetCalibration()
         }
         if (config && config.maxRounds !== undefined) {
             this.maxRounds = clampRounds(config.maxRounds)
@@ -513,6 +514,11 @@ export class SheetAgent {
             }
         }
 
+        this._lastBuiltCursor = {
+            lastSentCtx: curCtx,
+            lastSentSkillSig: skillSig,
+            recapSentIdx: this.recap.length
+        }
         if (opt.commit !== false) {
             this._lastSentCtx = curCtx
             this._lastSentSkillSig = skillSig
@@ -825,6 +831,17 @@ export class SheetAgent {
         let finalReply = ''
         let turnStarted = false
         let turnLogged = false
+        let pushedUserMsg = null
+        let cursorCommitted = false
+        let pendingCursor = null
+        const commitDynamicCursor = () => {
+            if (cursorCommitted || !pendingCursor) return
+            this._lastSentCtx = pendingCursor.lastSentCtx
+            this._lastSentSkillSig = pendingCursor.lastSentSkillSig
+            this._recapSentIdx = pendingCursor.recapSentIdx
+            this._contextDirty = false
+            cursorCommitted = true
+        }
 
         try {
             const { stream = false, signal } = opt
@@ -842,11 +859,13 @@ export class SheetAgent {
             this.budget.set('tools', JSON.stringify(tools), { pinned: true })
             this.syncMemoryPart()
 
-            const dynBlock = this.buildDynamicContext(userInput, { readOnly, commit: true, availableTools: availTools })
+            const dynBlock = this.buildDynamicContext(userInput, { readOnly, commit: false, availableTools: availTools })
+            pendingCursor = this._lastBuiltCursor
             const planInput = [selBlock, docNotice, userInput].filter(Boolean).join('\n\n')
             const input = [dynBlock, selBlock, docNotice, userInput].filter(Boolean).join('\n\n')
             const userMsg = { role: 'user', content: input }
             this.budget.pushMessage(userMsg)
+            pushedUserMsg = this.budget.history[this.budget.history.length - 1]
             turnStarted = true
             let turnCheckpointed = false
 
@@ -887,51 +906,10 @@ export class SheetAgent {
             }
 
             // ① 思考阶段：模型本身不产出推理时，先做一次规划
-            //    规划单独占一个思考块（round 0），执行阶段每轮各占一个 —— 
-            //    早期只有一个块，用户以为「只有最开始才有思考」。
-            //
-            //    已经确认会思考的模型跳过这一步：它的思考本身就是规划，
-            //    再问一遍只会得到一段更长的独白（还挤占了正文预算）。
             const needsPlan = thinkingOn && this.config.planFirst !== false &&
                 !isReasoningModel(this.config.model) && this.reasoningModel !== true
             if (needsPlan) {
-                this.onEvent({ type: 'thinking_start', round: 0, phase: 'plan', total: maxRounds })
-                // 把 signal 传下去：规划也是几秒钟的网络等待，用户点停止就该立刻断
-                const planned = await this._plan(planInput, { signal, readOnly })
-                if (planned?.metrics) addMetrics(planned.metrics)
-                const planText = planned.text
-                this.onEvent({ type: 'thinking_end', round: 0, phase: 'plan' })
-
-                /*
-                 * 规划只写出了「思考」、没写出正文 —— 这说明模型本身在思考，
-                 * 不需要额外规划。把这段兜底文本塞进历史更危险：模型会把它
-                 * 当成自己的最终答复，直接「交卷」，一个工具都不调（实测踩到）。
-                 * 所以：记下它是推理模型，正文丢弃，继续执行。
-                 */
-                if (planned.fallback) this.reasoningModel = true
-
-                /*
-                 * 计划要留在上下文里。
-                 *
-                 * 以前计划只推给界面：用户看得到、模型自己下一轮看不到。
-                 * 于是问「刚才不是说先核对 B 列吗」时它一脸茫然，
-                 * 同一个任务在十几轮里反复改主意 —— 计划越长越像白写。
-                 * 这里压到 200 字存进历史：够它记住方向，又不至于吃掉预算。
-                 */
-                /*
-                 * 计划附在当前 user 消息末尾而非独立 push 一条 role:'assistant' 消息：
-                 * 否则第 1 轮会以 assistant 结尾（严格交替网关报 400 或当成续写），
-                 * 且回合结束后会留下连续两条 assistant 消息破坏 budget.trim 的轮次成对裁剪。
-                 */
-                if (planText && !planned.fallback) {
-                    const briefPlan = String(planText).replace(/\s+/g, ' ').slice(0, 200)
-                    userMsg.content = `${userMsg.content}\n\n（执行计划，供后续对照）${briefPlan}`
-                    userMsg._tokens = estimateAny({ role: 'user', content: userMsg.content })
-                    const planSteps = parsePlanSteps(planText)
-                    if (planSteps.length) {
-                        this.onEvent({ type: 'plan', steps: planSteps, raw: planText })
-                    }
-                }
+                await this._runPlanPhase(planInput, userMsg, { signal, readOnly, maxRounds, addMetrics })
             }
 
             const toolHistory = []
@@ -984,73 +962,9 @@ export class SheetAgent {
             let rescueEffort = ''
             /** 避免单轮反复提醒超长思考 */
             let longThinkWarned = false
-            /** 上下文压缩的战果：被精简的参数条数、微压缩与超窗自救次数 */
-            let briefedArgs = 0
-            let dedupedReads = 0
-            let microCompacted = 0
-            let overflowRecoveries = 0
-
-            /** 统一四层压缩入口（Tier 1 零成本微压缩 → Tier 2 量纲对齐滞回压缩 → 历史折叠入 memorySummary）。 */
-            const runCompaction = (mode = 'normal') => {
-                const emergency = mode === 'emergency'
-                const targetScaled = emergency
-                    ? Math.max(2000, Math.floor(this.budget.compactTarget * 0.72))
-                    : this.budget.compactTarget
-                const beforeTok = this.budget.used()
-
-                // Tier 1：零成本微压缩（无损去重 + 旧写回执折叠 + 旧中间叙述收拢）
-                const mc = microCompactToolHistory(toolHistory, {
-                    readOnlyTools: this.profile.readOnlyTools,
-                    keepRecent: emergency ? 1 : 3
-                })
-                if (mc.deduped) dedupedReads += mc.deduped
-                if (mc.stubbedWrites || mc.trimmedNarrations) microCompacted += mc.stubbedWrites + mc.trimmedNarrations
-                this.budget.setTransient('toolHistory', toolHistoryTokens(toolHistory))
-
-                // Tier 2：量纲对齐的工具历史压缩（带 maxRecentTokens 预算上限，根除 104K→67K 震荡）
-                const thCharsNow = toolHistory.reduce((n, m) => n + String(m.content || '').length, 0)
-                if (this.budget.used() > targetScaled || thCharsNow > TOOL_HISTORY_CHARS) {
-                    const rawToolTarget = this.budget.rawBudgetFor('toolHistory', targetScaled)
-                    const maxRecentTok = emergency
-                        ? Math.max(600, Math.floor(rawToolTarget * 0.45))
-                        : Math.max(900, Math.floor(rawToolTarget * 0.65))
-                    shrinkToolHistory(toolHistory, {
-                        targetTokens: rawToolTarget,
-                        keepRecent: emergency ? 1 : 2,
-                        maxRecentTokens: maxRecentTok,
-                        readOnlyTools: this.profile.readOnlyTools
-                    })
-                    this.budget.setTransient('toolHistory', toolHistoryTokens(toolHistory))
-                }
-
-                // Tier 2b：仍超目标水位时折叠较旧对话轮次进单点 memorySummary，并同步最新已验证事实账本
-                if (this.budget.used() > targetScaled) {
-                    const droppedMsgs = []
-                    this.budget.trim({
-                        keepTurns: emergency ? 1 : 3,
-                        target: targetScaled,
-                        droppedOut: droppedMsgs
-                    })
-                    if (droppedMsgs.length) {
-                        this.memorySummary = buildRuleSummary(this.memorySummary, droppedMsgs, this.recap.slice(-10))
-                        this._contextDirty = true
-                    }
-                }
-                this.syncMemoryPart()
-
-                const afterTok = this.budget.used()
-                const saved = Math.max(0, beforeTok - afterTok)
-                if (saved > 0) {
-                    this._compactions += 1
-                    this.onEvent({
-                        type: 'notice',
-                        text: (emergency ? '触发超窗紧急压缩：' : '已自动压缩上下文：') +
-                            `释放约 ${(saved / 1000).toFixed(1)}K token（${(beforeTok / 1000).toFixed(1)}K → ${(afterTok / 1000).toFixed(1)}K）`
-                    })
-                    this.onEvent({ type: 'usage', usage: this.budget.breakdown() })
-                }
-                return { beforeTok, afterTok, saved }
-            }
+            const compactStats = { briefedArgs: 0, dedupedReads: 0, microCompacted: 0, overflowRecoveries: 0 }
+            /** 统一四层压缩入口（委托 _compactForRound）。 */
+            const runCompaction = (mode = 'normal') => this._compactForRound(toolHistory, compactStats, mode)
 
             for (let round = 1; round <= maxRounds; round++) {
                 if (signal?.aborted) throw new Error('已停止')
@@ -1141,8 +1055,8 @@ export class SheetAgent {
                 try {
                     resp = await invokeLlm()
                 } catch (llmErr) {
-                    if (!signal?.aborted && isContextOverflowError(llmErr) && overflowRecoveries < 2) {
-                        overflowRecoveries++
+                    if (!signal?.aborted && isContextOverflowError(llmErr) && compactStats.overflowRecoveries < 2) {
+                        compactStats.overflowRecoveries++
                         const reportedMax = extractModelContextLimit(llmErr)
                         const prevLim = this.budget.limit
                         const newLim = this.budget.shrinkLimitForOverflow(reportedMax, this.budget.used())
@@ -1160,6 +1074,7 @@ export class SheetAgent {
                 }
 
                 closeThink()
+                commitDynamicCursor()
 
                 const toolCalls = stream ? resp.toolCalls : extractToolCalls(resp)
 
@@ -1229,14 +1144,17 @@ export class SheetAgent {
                     if (hCheck.hallucinated && !signal?.aborted) {
                         const isWord = this.profile.kind === 'word'
                         const targetNoun = isWord ? '文档' : '表格'
+                        const hasUnmatched = Array.isArray(hCheck.unmatchedClaims) && hCheck.unmatchedClaims.length > 0
                         if (hallucinationRescues < 2 && round < maxRounds) {
                             hallucinationRescues++
                             const exTools = isWord
                                 ? 'undo_doc / replace_paragraph / format_paragraphs / smart_fill_field / insert_toc'
                                 : 'list_sheets / read_range / write_range / filter_to_sheet / manage_sheet / restore_backup'
-                            const reasonText = allToolCalls.length === 0
-                                ? '你本轮没有调用任何工具（实际调用次数 = 0）'
-                                : `你本轮只执行了 ${allToolCalls.length} 次只读或失败调用，没有任何实际写入生效`
+                            const reasonText = hasUnmatched
+                                ? `你回复中声称「${hCheck.unmatchedClaims.join('、')}」，但本轮并未成功调用对应的工具`
+                                : (allToolCalls.length === 0
+                                    ? '你本轮没有调用任何工具（实际调用次数 = 0）'
+                                    : `你本轮只执行了 ${allToolCalls.length} 次只读或失败调用，没有任何实际写入生效`)
                             // 撤回流式界面上已经刷出的假回执气泡，避免真假两段同时残留
                             this.onEvent({ type: 'discard_stream', reason: 'hallucination' })
                             toolHistory.push({ role: 'assistant', content: finalReply })
@@ -1249,16 +1167,22 @@ export class SheetAgent {
                             })
                             this.onEvent({
                                 type: 'notice',
-                                text: allToolCalls.length === 0
-                                    ? `检测到模型未调用任何工具却声称已完成操作，已自动拦截并要求实际调用工具执行（第 ${hallucinationRescues} 次）`
-                                    : `检测到模型未执行任何有效写操作却声称已完成，已自动拦截并要求实际调用工具执行（第 ${hallucinationRescues} 次）`
+                                text: hasUnmatched
+                                    ? (allToolCalls.length === 0
+                                        ? `检测到模型未调用任何工具却声称「${hCheck.unmatchedClaims.join('、')}」，已自动拦截并要求实际调用工具执行（第 ${hallucinationRescues} 次）`
+                                        : `检测到模型声称「${hCheck.unmatchedClaims.join('、')}」但未成功调用对应工具，已自动拦截并要求实际执行（第 ${hallucinationRescues} 次）`)
+                                    : (allToolCalls.length === 0
+                                        ? `检测到模型未调用任何工具却声称已完成操作，已自动拦截并要求实际调用工具执行（第 ${hallucinationRescues} 次）`
+                                        : `检测到模型未执行任何有效写操作却声称已完成，已自动拦截并要求实际调用工具执行（第 ${hallucinationRescues} 次）`)
                             })
                             finalReply = ''
                             continue
                         }
                         // 多次拦截后模型仍拒不调用工具：强制加醒目系统核查警告，绝不静默放行假回执
                         unverifiedHallucination = true
-                        const warnBanner = `> ⚠️ **系统核查警告**：模型本轮未执行任何有效工具调用（实际工具调用 ${allToolCalls.length} 次），下方声称的执行步骤与结果**并未在当前${targetNoun}中真实发生**。\n\n`
+                        const warnBanner = hasUnmatched
+                            ? `> ⚠️ **系统核查警告**：模型回复中声称「${hCheck.unmatchedClaims.join('、')}」，但本轮并未成功调用对应工具，上述操作**并未真实完成**。\n\n`
+                            : `> ⚠️ **系统核查警告**：模型本轮未执行任何有效工具调用（实际工具调用 ${allToolCalls.length} 次），下方声称的执行步骤与结果**并未在当前${targetNoun}中真实发生**。\n\n`
                         finalReply = warnBanner + finalReply
                         if (stream) {
                             this.onEvent({ type: 'discard_stream', reason: 'hallucination_warn' })
@@ -1600,32 +1524,13 @@ export class SheetAgent {
                         if (slot) {
                             slot.function.arguments = brief.json
                             assistantMsg._tokCallsVal = undefined
-                            briefedArgs++
+                            compactStats.briefedArgs++
                         }
                     }
 
-                    // 纪要与零成本事实账本：成功写操作先吊销被改工作表的过时读结论，再沉淀新事实，压缩后绝不失忆也不留脏事实
+                    // 纪要与零成本事实账本：成功写操作先吊销被改工作表的过时读结论，再沉淀新事实
                     if (!isFailedResult(result) && !readOnly && isMutatingGuess) {
-                        if (name === 'restore_backup' || name === 'undo_doc') {
-                            this.facts.clear()
-                        } else {
-                            const dirtySheets = new Set()
-                            if (result?.sheet) dirtySheets.add(result.sheet)
-                            if (result?.targetSheet) dirtySheets.add(result.targetSheet)
-                            if (args?.sheet) dirtySheets.add(args.sheet)
-                            if (name === 'manage_sheet' && args?.name) dirtySheets.add(args.name)
-                            if (Array.isArray(args?.sheets)) for (const s of args.sheets) dirtySheets.add(s)
-                            for (const rawAddr of [args?.address, args?.to, args?.target, args?.out]) {
-                                const addrStr = String(rawAddr || '').trim()
-                                if (!addrStr) continue
-                                const bang = addrStr.lastIndexOf('!')
-                                if (bang > 0) dirtySheets.add(addrStr.slice(0, bang).replace(/^'?\[[^\]]+\]/, '').replace(/^'|'$/g, ''))
-                                else if ((rawAddr === args?.target || rawAddr === args?.out) && !/^\$?[A-Za-z]{1,3}\$?\d+/.test(addrStr)) {
-                                    dirtySheets.add(addrStr.replace(/^'?\[[^\]]+\]/, '').replace(/^'|'$/g, ''))
-                                }
-                            }
-                            for (const ds of dirtySheets) this.facts.invalidateSheet(ds)
-                        }
+                        this._invalidateFactsForMutation(name, args, result)
                     }
                     this.addRecap(name, args, result)
                     this.facts.record(name, args, result)
@@ -1796,100 +1701,10 @@ export class SheetAgent {
                 })
             }
 
-            // 重复调用被拦下：说清楚为什么停，而不是留一句空回复。
-            // 注意措辞要与事实一致：第 3 次是被拦下的，实际只执行了 2 次。
-            if (!finalReply && stuck) {
-                if (stuck.reason === 'streak') {
-                    /*
-                     * 连续失败停下时，要说「问题出在哪一层」。
-                     *
-                     * 用户看到的三条 ENOENT 长得很像，但真正的原因往往是
-                     * 「它以为有『序号』这一列，而表头里没有」—— 这种前提错误
-                     * 不会再试出新结果，需要用户补一句真实表头。
-                     */
-                    finalReply = `已停止：连续 ${stuck.times} 次调用都失败，再试也只会是同一个错。\n` +
-                        (stuck.lastError ? `最后一次错误（${stuck.name}）：${stuck.lastError}\n` : '') +
-                        '这通常不是参数笔误，而是对表格的理解有偏差（列名、表名、区域对不上）。\n' +
-                        '把正确的表头或区域告诉我，我就能接着做；也可以只让我先读一遍表头确认。'
-                } else {
-                    const lastErr = [...allToolCalls].reverse().find((t) => t.result && t.result.error)
-                    const okCalls = allToolCalls.filter((t) => !isFailedResult(t.result))
-                    const mutCheckReply = typeof this.profile.isMutatingCall === 'function' ? this.profile.isMutatingCall : () => true
-                    const appliedWrites = okCalls.filter((t) => mutCheckReply(t.name, t.args || {})).map((t) => describeChange(t))
-                    const okReadsCount = okCalls.length - appliedWrites.length
-                    const liveState = typeof this.profile.getStateSummary === 'function' ? this.profile.getStateSummary() : null
-                    let stateLine = ''
-                    if (liveState && Number.isFinite(liveState.paragraphs)) {
-                        stateLine = `\n当前文档状态（未回滚）：${liveState.paragraphs} 段 / ${liveState.words} 字 / ${liveState.headingsCount} 标题 / ${liveState.tocCount} 目录域 / 表格 ${liveState.tables ?? 0} / 修订 ${liveState.revisionsCount ?? 0}。`
-                    } else if (liveState && liveState.kind === 'sheet') {
-                        const bkPart = liveState.backupsCount ? `；表内 _备份_* 共 ${liveState.backupsCount} 张` : ''
-                        stateLine = `\n当前工作簿状态（未回滚）：「${liveState.name}」，共 ${liveState.sheetsCount} 张表（活动表：${liveState.activeSheet || '未知'}${bkPart}）。`
-                    }
-                    const isSheetKind = this.profile.kind !== 'word'
-                    const breakerNote = stuck.readOnlyVerify
-                        ? ''
-                        : '\n说明：防震荡拦截仅按「工具名 + 参数完全相同」计数（修改任意参数即重置，不会拦合法修参重试）；它不是 batch(transaction:true) 事务失败，因此不会自动回滚前序已生效写入。'
-                    const nextStepHint = stuck.name === 'insert_toc'
-                        ? '\n下一步：如需核验目录条目与页码，请改用 insert_toc({ action: "inspect" })（只读），勿反复调用 insert。'
-                        : (isSheetKind
-                            ? '\n下一步：请核对上述已生效写入；若要继续处理，请修改参数或更换目标区域后重试；若需撤回已自动备份的改动，可用 restore_backup 或在顶部「存档中心」一键回退。'
-                            : '\n下一步：请核对当前文档状态；若要继续请调整参数再试，如需回退可调用 undo_doc。')
-                    const headLine = stuck.readOnlyVerify
-                        ? `已停止：${stuck.name} 在未改动${isSheetKind ? '表格' : '文档'}的情况下反复用相同参数只读查询第 ${stuck.times} 次（已超出只读核验上限 6 次，未执行）。`
-                        : (stuck.intervening
-                            ? `已停止：${stuck.name} 在本轮累计用完全相同参数调用第 ${stuck.times} 次（超出防震荡上限 4 次，未执行）。`
-                            : `已停止：${stuck.name} 连续用完全相同参数反复调用（第 ${stuck.times} 次被拦下，未执行）。`)
-                    finalReply = headLine +
-                        (appliedWrites.length
-                            ? `\n本轮前序已执行生效（未回滚，${appliedWrites.length} 步写入${okReadsCount ? `，另 ${okReadsCount} 步只读` : ''}）：${appliedWrites.slice(-6).join('；')}。`
-                            : (okReadsCount ? `\n本轮前序仅执行了 ${okReadsCount} 步只读查询，未修改${isSheetKind ? '表格' : '文档'}。` : '')) +
-                        stateLine +
-                        breakerNote +
-                        nextStepHint +
-                        (lastErr ? `\n最后一次错误：${lastErr.result.error}` : '')
-                }
-            }
-
-            // 工具失败或轮次耗尽时给出可读结论，不要返回空
             if (!finalReply) {
-                const lastErr = [...allToolCalls].reverse().find((t) => t.result && t.result.error)
-                if (lastErr) {
-                    finalReply = `操作未完成：${lastErr.name} — ${lastErr.result.error}`
-                } else if (allToolCalls.length) {
-                    /*
-                     * 轮次用完时的收尾。
-                     *
-                     * 只列「有副作用」的调用：读一百次表不算进展，把它写进
-                     * 「已完成」只会让用户以为做了很多事。一条读类都没写时
-                     * 要明说「还没有改动任何内容」，这比一串工具名诚实得多。
-                     */
-                    const changes = allToolCalls.filter((t) =>
-                        !isFailedResult(t.result) && this.profile.isMutatingCall(t.name, t.args || {}))
-                    const reads = allToolCalls.length - changes.length
-                    const done = [...new Set(changes.map(describeChange))].slice(-6)
-                    finalReply = done.length
-                        ? `工具轮次用完了。已完成的改动：${done.join('；')}。\n` +
-                          `还没做完的部分（例如${this.profile.kind === 'word' ? '排版、目录更新、最后的核对' : '排序、格式、最后的核对'}）请告诉我，我接着做。`
-                        : `工具轮次用完了，但还没有任何实际改动 —— 前面 ${reads} 次都是读取/查询。\n` +
-                          '可以让我继续，或把任务拆小一点再试。'
-                } else {
-                    /*
-                     * 没工具调用、没工具错误、正文也是空 —— 只剩「上游什么都没给」这一种。
-                     *
-                     * 以前这里不做处理，send() 返回空串，面板只能打一句「未产生文字回复」，
-                     * finish_reason 和思考长度都不告诉人，无从判断是「想太久」还是「服务端抽风」。
-                     * 思考里有东西就把它交出去 —— 那往往就是已经想好的方案。
-                     */
-                    const why = finishReason
-                        ? `finish_reason=${finishReason}${thinkTokens ? `，思考约 ${thinkTokens} token / 上限 ${maxTokens}` : ''}`
-                        : '上游未给结束原因'
-                    const tail = String(lastReasoning || '').trim()
-                    finalReply = tail
-                        ? `（这一轮模型只输出了思考、没有产出正文（${why}）。` +
-                          `下面是思考的末尾部分，方案可能已经在这里想好了：）\n\n` +
-                          (tail.length > 1200 ? `…${tail.slice(-1200)}` : tail)
-                        : `（这一轮模型没有任何输出（${why}）。可以让我「继续」，或把需求拆小一点再试。）`
-                }
+                finalReply = this._buildTurnFallbackReply({
+                    stuck, allToolCalls, finishReason, thinkTokens, maxTokens, lastReasoning
+                })
             }
 
             // 最终答复写回历史。
@@ -1960,10 +1775,10 @@ export class SheetAgent {
                     toolMessages: toolHistory.filter((m) => m.role === 'tool').length,
                     toolHistoryChars: finalToolChars,
                     toolHistoryTokens: finalToolTok,
-                    briefedArgs,
-                    dedupedReads,
-                    microCompacted,
-                    overflowRecoveries,
+                    briefedArgs: compactStats.briefedArgs,
+                    dedupedReads: compactStats.dedupedReads,
+                    microCompacted: compactStats.microCompacted,
+                    overflowRecoveries: compactStats.overflowRecoveries,
                     compactions: this._compactions,
                     tokenScale: this.budget.tokenScale,
                     peakTokens: usage.peakTokens || 0,
@@ -1986,6 +1801,18 @@ export class SheetAgent {
              * 那才是真正的信息失真。
              */
             if (turnStarted && !turnLogged) {
+                if (allToolCalls.length === 0) {
+                    if (pushedUserMsg) {
+                        const idx = this.budget.history.lastIndexOf(pushedUserMsg)
+                        if (idx >= 0) this.budget.history.splice(idx, 1)
+                    }
+                    if (cursorCommitted) this._contextDirty = true
+                } else if (pushedUserMsg && this.budget.history[this.budget.history.length - 1] === pushedUserMsg) {
+                    this.budget.pushMessage({
+                        role: 'assistant',
+                        content: `[本轮执行中途中断（已执行 ${allToolCalls.length} 步工具调用），后续未完成]`
+                    })
+                }
                 try {
                     this.addTurn(userInput, finalReply, {
                         tools: allToolCalls.length,
@@ -1998,6 +1825,176 @@ export class SheetAgent {
             // 这里只兜底：异常中断时别把最后一个块留在「正在思考…」状态。
             if (thinkingOn) this.onEvent({ type: 'thinking_end', phase: 'abort' })
         }
+    }
+
+    /** ① 执行规划阶段（拆自 send()）。 */
+    async _runPlanPhase(planInput, userMsg, { signal, readOnly, maxRounds, addMetrics }) {
+        this.onEvent({ type: 'thinking_start', round: 0, phase: 'plan', total: maxRounds })
+        const planned = await this._plan(planInput, { signal, readOnly })
+        if (planned?.metrics) addMetrics(planned.metrics)
+        const planText = planned.text
+        this.onEvent({ type: 'thinking_end', round: 0, phase: 'plan' })
+        if (planned.fallback) this.reasoningModel = true
+        if (planText && !planned.fallback) {
+            const briefPlan = String(planText).replace(/\s+/g, ' ').slice(0, 200)
+            userMsg.content = `${userMsg.content}\n\n（执行计划，供后续对照）${briefPlan}`
+            userMsg._tokens = estimateAny({ role: 'user', content: userMsg.content })
+            const planSteps = parsePlanSteps(planText)
+            if (planSteps.length) {
+                this.onEvent({ type: 'plan', steps: planSteps, raw: planText })
+            }
+        }
+    }
+
+    /** ② 四层滞回压缩（拆自 send()）。 */
+    _compactForRound(toolHistory, stats, mode = 'normal') {
+        const emergency = mode === 'emergency'
+        const targetScaled = emergency
+            ? Math.max(2000, Math.floor(this.budget.compactTarget * 0.72))
+            : this.budget.compactTarget
+        const beforeTok = this.budget.used()
+
+        const mc = microCompactToolHistory(toolHistory, {
+            readOnlyTools: this.profile.readOnlyTools,
+            keepRecent: emergency ? 1 : 3
+        })
+        if (mc.deduped) stats.dedupedReads += mc.deduped
+        if (mc.stubbedWrites || mc.trimmedNarrations) stats.microCompacted += mc.stubbedWrites + mc.trimmedNarrations
+        this.budget.setTransient('toolHistory', toolHistoryTokens(toolHistory))
+
+        const thCharsNow = toolHistory.reduce((n, m) => n + String(m.content || '').length, 0)
+        if (this.budget.used() > targetScaled || thCharsNow > TOOL_HISTORY_CHARS) {
+            const rawToolTarget = this.budget.rawBudgetFor('toolHistory', targetScaled)
+            const maxRecentTok = emergency
+                ? Math.max(600, Math.floor(rawToolTarget * 0.45))
+                : Math.max(900, Math.floor(rawToolTarget * 0.65))
+            shrinkToolHistory(toolHistory, {
+                targetTokens: rawToolTarget,
+                keepRecent: emergency ? 1 : 2,
+                maxRecentTokens: maxRecentTok,
+                readOnlyTools: this.profile.readOnlyTools
+            })
+            this.budget.setTransient('toolHistory', toolHistoryTokens(toolHistory))
+        }
+
+        if (this.budget.used() > targetScaled) {
+            const droppedMsgs = []
+            this.budget.trim({
+                keepTurns: emergency ? 1 : 3,
+                target: targetScaled,
+                droppedOut: droppedMsgs
+            })
+            if (droppedMsgs.length) {
+                this.memorySummary = buildRuleSummary(this.memorySummary, droppedMsgs, this.recap.slice(-10))
+                this._contextDirty = true
+            }
+        }
+        this.syncMemoryPart()
+
+        const afterTok = this.budget.used()
+        const saved = Math.max(0, beforeTok - afterTok)
+        if (saved > 0) {
+            this._compactions += 1
+            this.onEvent({
+                type: 'notice',
+                text: (emergency ? '触发超窗紧急压缩：' : '已自动压缩上下文：') +
+                    `释放约 ${(saved / 1000).toFixed(1)}K token（${(beforeTok / 1000).toFixed(1)}K → ${(afterTok / 1000).toFixed(1)}K）`
+            })
+            this.onEvent({ type: 'usage', usage: this.budget.breakdown() })
+        }
+        return { beforeTok, afterTok, saved }
+    }
+
+    /** ③ 成功写操作后吊销受影响工作表的过时事实（拆自 send()）。 */
+    _invalidateFactsForMutation(name, args, result) {
+        if (name === 'restore_backup' || name === 'undo_doc') {
+            this.facts.clear()
+            return
+        }
+        const dirtySheets = new Set()
+        if (result?.sheet) dirtySheets.add(result.sheet)
+        if (result?.targetSheet) dirtySheets.add(result.targetSheet)
+        if (args?.sheet) dirtySheets.add(args.sheet)
+        if (name === 'manage_sheet' && args?.name) dirtySheets.add(args.name)
+        if (Array.isArray(args?.sheets)) for (const s of args.sheets) dirtySheets.add(s)
+        for (const rawAddr of [args?.address, args?.to, args?.target, args?.out]) {
+            const addrStr = String(rawAddr || '').trim()
+            if (!addrStr) continue
+            const bang = addrStr.lastIndexOf('!')
+            if (bang > 0) dirtySheets.add(addrStr.slice(0, bang).replace(/^'?\[[^\]]+\]/, '').replace(/^'|'$/g, ''))
+            else if ((rawAddr === args?.target || rawAddr === args?.out) && !/^\$?[A-Za-z]{1,3}\$?\d+/.test(addrStr)) {
+                dirtySheets.add(addrStr.replace(/^'?\[[^\]]+\]/, '').replace(/^'|'$/g, ''))
+            }
+        }
+        for (const ds of dirtySheets) this.facts.invalidateSheet(ds)
+    }
+
+    /** ④ 熔断/轮次耗尽/空输出兜底答复生成（拆自 send()）。 */
+    _buildTurnFallbackReply({ stuck, allToolCalls, finishReason, thinkTokens, maxTokens, lastReasoning }) {
+        if (stuck) {
+            if (stuck.reason === 'streak') {
+                return `已停止：连续 ${stuck.times} 次调用都失败，再试也只会是同一个错。\n` +
+                    (stuck.lastError ? `最后一次错误（${stuck.name}）：${stuck.lastError}\n` : '') +
+                    '这通常不是参数笔误，而是对表格的理解有偏差（列名、表名、区域对不上）。\n' +
+                    '把正确的表头或区域告诉我，我就能接着做；也可以只让我先读一遍表头确认。'
+            }
+            const lastErr = [...allToolCalls].reverse().find((t) => t.result && t.result.error)
+            const okCalls = allToolCalls.filter((t) => !isFailedResult(t.result))
+            const mutCheckReply = typeof this.profile.isMutatingCall === 'function' ? this.profile.isMutatingCall : () => true
+            const appliedWrites = okCalls.filter((t) => mutCheckReply(t.name, t.args || {})).map((t) => describeChange(t))
+            const okReadsCount = okCalls.length - appliedWrites.length
+            const liveState = typeof this.profile.getStateSummary === 'function' ? this.profile.getStateSummary() : null
+            let stateLine = ''
+            if (liveState && Number.isFinite(liveState.paragraphs)) {
+                stateLine = `\n当前文档状态（未回滚）：${liveState.paragraphs} 段 / ${liveState.words} 字 / ${liveState.headingsCount} 标题 / ${liveState.tocCount} 目录域 / 表格 ${liveState.tables ?? 0} / 修订 ${liveState.revisionsCount ?? 0}。`
+            } else if (liveState && liveState.kind === 'sheet') {
+                const bkPart = liveState.backupsCount ? `；表内 _备份_* 共 ${liveState.backupsCount} 张` : ''
+                stateLine = `\n当前工作簿状态（未回滚）：「${liveState.name}」，共 ${liveState.sheetsCount} 张表（活动表：${liveState.activeSheet || '未知'}${bkPart}）。`
+            }
+            const isSheetKind = this.profile.kind !== 'word'
+            const breakerNote = stuck.readOnlyVerify
+                ? ''
+                : '\n说明：防震荡拦截仅按「工具名 + 参数完全相同」计数（修改任意参数即重置，不会拦合法修参重试）；它不是 batch(transaction:true) 事务失败，因此不会自动回滚前序已生效写入。'
+            const nextStepHint = stuck.name === 'insert_toc'
+                ? '\n下一步：如需核验目录条目与页码，请改用 insert_toc({ action: "inspect" })（只读），勿反复调用 insert。'
+                : (isSheetKind
+                    ? '\n下一步：请核对上述已生效写入；若要继续处理，请修改参数或更换目标区域后重试；若需撤回已自动备份的改动，可用 restore_backup 或在顶部「存档中心」一键回退。'
+                    : '\n下一步：请核对当前文档状态；若要继续请调整参数再试，如需回退可调用 undo_doc。')
+            const headLine = stuck.readOnlyVerify
+                ? `已停止：${stuck.name} 在未改动${isSheetKind ? '表格' : '文档'}的情况下反复用相同参数只读查询第 ${stuck.times} 次（已超出只读核验上限 6 次，未执行）。`
+                : (stuck.intervening
+                    ? `已停止：${stuck.name} 在本轮累计用完全相同参数调用第 ${stuck.times} 次（超出防震荡上限 4 次，未执行）。`
+                    : `已停止：${stuck.name} 连续用完全相同参数反复调用（第 ${stuck.times} 次被拦下，未执行）。`)
+            return headLine +
+                (appliedWrites.length
+                    ? `\n本轮前序已执行生效（未回滚，${appliedWrites.length} 步写入${okReadsCount ? `，另 ${okReadsCount} 步只读` : ''}）：${appliedWrites.slice(-6).join('；')}。`
+                    : (okReadsCount ? `\n本轮前序仅执行了 ${okReadsCount} 步只读查询，未修改${isSheetKind ? '表格' : '文档'}。` : '')) +
+                stateLine + breakerNote + nextStepHint +
+                (lastErr ? `\n最后一次错误：${lastErr.result.error}` : '')
+        }
+
+        const lastErr = [...allToolCalls].reverse().find((t) => t.result && t.result.error)
+        if (lastErr) return `操作未完成：${lastErr.name} — ${lastErr.result.error}`
+        if (allToolCalls.length) {
+            const changes = allToolCalls.filter((t) =>
+                !isFailedResult(t.result) && this.profile.isMutatingCall(t.name, t.args || {}))
+            const reads = allToolCalls.length - changes.length
+            const done = [...new Set(changes.map(describeChange))].slice(-6)
+            return done.length
+                ? `工具轮次用完了。已完成的改动：${done.join('；')}。\n` +
+                  `还没做完的部分（例如${this.profile.kind === 'word' ? '排版、目录更新、最后的核对' : '排序、格式、最后的核对'}）请告诉我，我接着做。`
+                : `工具轮次用完了，但还没有任何实际改动 —— 前面 ${reads} 次都是读取/查询。\n` +
+                  '可以让我继续，或把任务拆小一点再试。'
+        }
+        const why = finishReason
+            ? `finish_reason=${finishReason}${thinkTokens ? `，思考约 ${thinkTokens} token / 上限 ${maxTokens}` : ''}`
+            : '上游未给结束原因'
+        const tail = String(lastReasoning || '').trim()
+        return tail
+            ? `（这一轮模型只输出了思考、没有产出正文（${why}）。` +
+              `下面是思考的末尾部分，方案可能已经在这里想好了：）\n\n` +
+              (tail.length > 1200 ? `…${tail.slice(-1200)}` : tail)
+            : `（这一轮模型没有任何输出（${why}）。可以让我「继续」，或把需求拆小一点再试。）`
     }
 
     /**

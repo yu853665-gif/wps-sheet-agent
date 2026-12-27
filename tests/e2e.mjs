@@ -296,12 +296,33 @@ const cfgSave = await api('/config',{
 ck('保存配置返回成功', cfgSave.ok===true && cfgSave.result.saved===true, JSON.stringify(cfgSave))
 
 const cfgBack = await api('/config')
-ck('读回配置含模型名与 Key',
-  cfgBack.result?.llm?.model==='deepseek-chat' && cfgBack.result?.llm?.apiKey==='sk-test-key',
+ck('读回配置已脱敏（不含明文 Key，返回 hasApiKey 与 apiKeyMasked）',
+  cfgBack.result?.llm?.model==='deepseek-chat' &&
+  cfgBack.result?.llm?.apiKey==='' &&
+  cfgBack.result?.llm?.hasApiKey===true &&
+  cfgBack.result?.llm?.apiKeyMasked==='sk-t****-key',
   JSON.stringify(cfgBack.result))
 ck('读回配置含上下文上限', cfgBack.result?.contextLimit===80000, String(cfgBack.result?.contextLimit))
 ck('配置文件确实落盘',
   existsSync(join(process.env.WPS_AGENT_DATA_DIR,'agent-config.json')))
+
+// 空 apiKey 保存其他字段：必须保留磁盘上的旧 Key
+const cfgKeep = await api('/config', {
+  llm:{ baseUrl:'https://api.deepseek.com/v1', apiKey:'', model:'deepseek-reasoner' },
+  contextLimit: 90000
+})
+ck('空 Key 保存时保留已有密钥',
+  cfgKeep.ok===true && cfgKeep.result?.hasApiKey===true && cfgKeep.result?.apiKeyMasked==='sk-t****-key',
+  JSON.stringify(cfgKeep.result))
+
+// clearApiKey: true 显式清空
+const cfgClr = await api('/config', {
+  llm:{ baseUrl:'https://api.deepseek.com/v1', apiKey:'', clearApiKey:true, model:'deepseek-chat' },
+  contextLimit: 80000
+})
+ck('clearApiKey 显式清空密钥',
+  cfgClr.ok===true && cfgClr.result?.hasApiKey===false && cfgClr.result?.apiKeyMasked==='',
+  JSON.stringify(cfgClr.result))
 
 /* ------------------------------------------------------------------ *
  * LLM 代理：回归「变量遮蔽导致恒返回 400」
@@ -314,10 +335,13 @@ let multiRoundHits = 0
 let badJsonHits = 0
 /** 最近一次上游请求收到的会话头（OpenCode 网关缺它会回 400 MissingSessionID）。 */
 let lastSessionHeader = null
+/** 最近一次上游请求收到的 Authorization 头（验证 useSavedKey 真实注入托管密钥）。 */
+let lastAuthHeader = null
 /** 规划调用的原始请求体（用来验证流式与 max_tokens 上限）。 */
 let lastPlanReq = null
 const mock = http.createServer(async (req,res)=>{
   lastSessionHeader = req.headers['x-opencode-session'] || null
+  lastAuthHeader = req.headers['authorization'] || null
   let raw=''
   for await (const chunk of req) raw+=chunk
   let body={}
@@ -688,6 +712,50 @@ const badKey = await fetch(`http://127.0.0.1:${PORT}/llm/chat`,{
   body: JSON.stringify({ baseUrl:llmBase, messages:[{role:'user',content:'hi'}] })
 })
 ck('缺 apiKey 返回明确错误', badKey.status===400)
+
+// 托管密钥 useSavedKey：同源放行并注入 Bearer，跨源拒绝防窃取
+await api('/config', {
+  llm:{ baseUrl:llmBase, apiKey:'sk-saved-e2e-9999', model:'m1' },
+  api:{ url:'', token:'' },
+  contextLimit: 80000
+})
+const savedOk = await fetch(`http://127.0.0.1:${PORT}/llm/chat`,{
+  method:'POST', headers:{'Content-Type':'application/json'},
+  body: JSON.stringify({ baseUrl:llmBase, useSavedKey:true, model:'m1',
+    messages:[{role:'user',content:'hi'}], stream:false })
+})
+await savedOk.text()
+ck('useSavedKey 同源代理注入已保存密钥',
+  savedOk.status===200 && lastAuthHeader==='Bearer sk-saved-e2e-9999',
+  `HTTP ${savedOk.status} auth=${lastAuthHeader}`)
+
+const savedCross = await fetch(`http://127.0.0.1:${PORT}/llm/chat`,{
+  method:'POST', headers:{'Content-Type':'application/json'},
+  body: JSON.stringify({ baseUrl:'https://evil.example.com/v1', useSavedKey:true, model:'m1',
+    messages:[{role:'user',content:'hi'}], stream:false })
+})
+const savedCrossTxt = await savedCross.text()
+ck('useSavedKey 跨源请求被 400 拒绝',
+  savedCross.status===400 && /同源/.test(savedCrossTxt),
+  `HTTP ${savedCross.status} ${savedCrossTxt.slice(0,120)}`)
+
+// 第一批安全回归：SSRF 防护、POST /config schema 校验、WS Origin 校验
+const { assertSafeLlmUrl, validateUserConfigPayload } = await import('../server/server.js')
+const throwsErr = (fn) => { try { fn(); return false } catch { return true } }
+ck('SSRF 硬拦截云元数据 169.254.169.254', throwsErr(() => assertSafeLlmUrl('http://169.254.169.254/latest/meta-data', PORT)))
+ck('SSRF 默认拦截私网 10.0.0.1', throwsErr(() => assertSafeLlmUrl('http://10.0.0.1:8080/v1/chat/completions', PORT)))
+ck('SSRF 拦截自递归访问本服务端口', throwsErr(() => assertSafeLlmUrl(`http://127.0.0.1:${PORT}/v1/chat/completions`, PORT)))
+ck('SSRF 放行本地回环其他端口（Ollama/vLLM）', (() => { try { assertSafeLlmUrl('http://127.0.0.1:11434/v1/chat/completions', PORT); return true } catch { return false } })())
+ck('SSRF 放行公网 HTTPS', (() => { try { assertSafeLlmUrl('https://api.deepseek.com/v1/chat/completions', PORT); return true } catch { return false } })())
+ck('POST /config schema 拦截未知顶层字段', throwsErr(() => validateUserConfigPayload({ rogue: 1 })))
+ck('POST /config schema 拦截非法 baseUrl 协议', throwsErr(() => validateUserConfigPayload({ llm: { baseUrl: 'file:///etc/passwd' } })))
+
+const badWsOk = await new Promise((resolve) => {
+  const bws = new WebSocket(`ws://127.0.0.1:${PORT}/bridge`, { headers: { Origin: 'https://evil.example.com' } })
+  bws.on('open', () => { bws.close(); resolve(true) })
+  bws.on('error', () => resolve(false))
+})
+ck('WebSocket /bridge 拒绝跨站恶意 Origin 握手', badWsOk === false)
 
 /* ------------------------------------------------------------------ *
  * 思考过程：推理模型的 reasoning_content 必须被解析出来

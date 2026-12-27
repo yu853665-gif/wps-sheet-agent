@@ -6,6 +6,8 @@
  */
 
 
+import { codedError as _codedError } from '../common.js'
+
 /** 破坏性操作前的自动快照工作表名前缀。 */
 export const BACKUP_PREFIX = '_备份_'
 
@@ -1419,12 +1421,7 @@ export function rangeRefsIn(formula) {
  * 带上 code 才能据此分支，也便于 REST 调用方按码处理。
  */
 export function codedError(code, message, extra = {}) {
-    const err = new Error(`[${code}] ${message}${extra.hint ? `\n→ ${extra.hint}` : ''}`)
-    err.code = code
-    for (const [k, v] of Object.entries(extra)) {
-        if (k !== 'hint') err[k] = v
-    }
-    return err
+    return _codedError(code, message, extra)
 }
 
 

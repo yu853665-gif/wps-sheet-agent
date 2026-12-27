@@ -33,7 +33,7 @@ import { buildWelcomeElement } from './welcome-view.js'
 import { describeSelection, createSelectionTracker } from './selection-bar.js'
 import { renderStatusBanner } from './doc-status.js'
 import {
-    loadConfig, loadConfigFromService, updateConfig, serviceBase, PRESETS
+    loadConfig, loadConfigFromService, updateConfig, serviceBase, getRuntimeToken, PRESETS
 } from '../core/config.js'
 import {
     saveCheckpoint, updateCheckpoint
@@ -79,9 +79,10 @@ function reportError(source, message, detail) {
             try { payloadDetail = JSON.stringify(detail).slice(0, 900) } catch { payloadDetail = String(detail) }
         }
 
+        const rtTok = getRuntimeToken()
         fetch(`${base}/log`, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: { 'Content-Type': 'application/json', ...(rtTok ? { Authorization: `Bearer ${rtTok}` } : {}) },
             body: JSON.stringify({ level: 'error', source, message: text, detail: payloadDetail })
         }).catch(() => { /* 上报失败不能递归报错 */ })
     } catch { /* 上报本身绝不能影响主流程 */ }
@@ -655,7 +656,7 @@ function renderWelcome() {
     chatEl.innerHTML = ''
     const wrap = buildWelcomeElement({
         inWord: isWordHost(),
-        needsKey: !(config && config.llm && config.llm.apiKey)
+        needsKey: !(config && config.llm && (config.llm.apiKey || config.llm.hasApiKey))
     })
     chatEl.appendChild(wrap)
     chatEl.scrollTop = 0
@@ -872,9 +873,10 @@ function reportToolTiming(name, ms, ok) {
     timingBudget--
     const base = serviceBase()
     if (!base) return
+    const rtTok = getRuntimeToken()
     fetch(`${base}/log`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...(rtTok ? { Authorization: `Bearer ${rtTok}` } : {}) },
         body: JSON.stringify({
             level: ok ? 'op' : 'warn',
             source: 'tool',
@@ -1061,7 +1063,7 @@ async function send(prefill) {
     stickBottom = true
     autoScroll(true)
 
-    if (!config.llm.apiKey) {
+    if (!config.llm.apiKey && !config.llm.hasApiKey) {
         appendMsg('error', '请先在设置中填写 API Key（右上角 ⚙）。')
         openSettings()
         return
@@ -1730,7 +1732,7 @@ function applyConfig(next) {
     if (agent) {
         agent.setConfig({
             ...config.llm,
-            proxyToken: config.api.token || '',
+            proxyToken: getRuntimeToken(),
             maxRounds: config.maxRounds,
             confirmDestructive: !!config.confirmDestructive
         })
@@ -1922,7 +1924,7 @@ async function init() {
         const common = {
             config: {
                 ...config.llm,
-                proxyToken: config.api.token || '',
+                proxyToken: getRuntimeToken(),
                 maxRounds: config.maxRounds,
                 confirmDestructive: !!config.confirmDestructive
             },

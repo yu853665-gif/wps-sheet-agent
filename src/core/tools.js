@@ -7,6 +7,7 @@
  */
 
 import { evaluate } from './calc.js'
+import { assertKnownArgsFromSchemas } from './common.js'
 import { EXTRA_ARGS, normalizeExcelFormula, normalizeToolArgs } from './tool-normalize.js'
 import {
     READ_ONLY_TOOLS, TOOL_SCHEMAS, TOOL_NAMES, selectTools
@@ -33,12 +34,12 @@ export function isReadOnlyTool(name, args) {
     if (READ_ONLY_TOOLS.has(name)) return true
     if (name === 'manage_chart') {
         const act = String(args?.action || 'create').toLowerCase()
-        return act === 'list' || act === 'inspect' || act === 'export'
+        return act === 'list' || act === 'inspect'
     }
     if (name === 'manage_image') {
         const hasPath = Boolean(args?.path || args?.imagePath || args?.filePath || args?.url)
         const act = String(args?.action || (hasPath ? 'insert' : 'list')).toLowerCase()
-        return act === 'list' || act === 'export_range'
+        return act === 'list'
     }
     if (name === 'word_bridge') {
         const act = String(args?.action || 'status').toLowerCase()
@@ -134,24 +135,7 @@ export function isDestructiveCall(name, args = {}) {
  * 宁可报错并列出可用参数，也不要假装成功。
  */
 function assertKnownArgs(name, args) {
-    if (!args || typeof args !== 'object' || Array.isArray(args)) return
-    const schema = TOOL_SCHEMAS.find((t) => t.function.name === name)
-    const allowed = new Set(Object.keys(schema?.function?.parameters?.properties || {}))
-    for (const k of EXTRA_ARGS[name] || []) allowed.add(k)
-    if (!allowed.size) return
-    const unknown = Object.keys(args).filter((k) => !allowed.has(k))
-    if (!unknown.length) return
-    /*
-     * 文案早就写死了 [EARGS]，e.code 却是 undefined ——
-     * 上层要区分「参数名写错」和「数据有问题」，只能去正则匹配中文。
-     */
-    const err = new Error(
-        `[EARGS] ${name} 不认识参数：${unknown.join('、')}。` +
-        `可用参数：${[...allowed].join('、')}`
-    )
-    err.code = 'EARGS'
-    err.retryable = false
-    throw err
+    assertKnownArgsFromSchemas(TOOL_SCHEMAS, EXTRA_ARGS, name, args)
 }
 
 /* ------------------------------------------------------------------ *
@@ -871,7 +855,8 @@ export function createToolRunner(sheetApi, opt = {}) {
             err.retryable = false
             throw err
         }
-        if (runOpt.readOnly && !isReadOnlyTool(name, args)) {
+        const normArgs = normalizeToolArgs(name, args)
+        if (runOpt.readOnly && !isReadOnlyTool(name, normArgs)) {
             const err = new Error(
                 `[EREADONLY] 当前处于「Chat 只读模式」，已拦截修改操作（${name}）。` +
                 '请直接提供分析/公式建议，或提示用户切换到「Agent 编辑模式」。'
@@ -880,7 +865,14 @@ export function createToolRunner(sheetApi, opt = {}) {
             err.retryable = false
             throw err
         }
-        const normArgs = normalizeToolArgs(name, args)
+        if (normArgs && normArgs.backup === false && !runOpt.allowSkipBackup) {
+            const err = new Error(
+                '[EARGS] 安全策略：禁止模型通过 backup:false 关闭自动备份（如需清理历史备份表请调用 cleanup_backups）'
+            )
+            err.code = 'EARGS'
+            err.retryable = false
+            throw err
+        }
         assertKnownArgs(name, normArgs)
         const out = fn(normArgs || {})
         return (out && typeof out.then === 'function') ? out : out
@@ -889,8 +881,6 @@ export function createToolRunner(sheetApi, opt = {}) {
     const runBatch = createBatchRunner({ sheetApi, runOne, isReadOnlyTool, withBook })
 
     return {
-        ...ops,
-
         /**
          * 批量执行：一次调用完成多步操作。
          *

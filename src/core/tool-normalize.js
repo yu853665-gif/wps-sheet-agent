@@ -16,7 +16,7 @@ export const EXTRA_ARGS = {
     find_cells: ['book'],
     locate_extent: ['book'],
     inspect_sheet: ['book'],
-    filter_to_sheet: ['book', 'address', 'addresses', 'where', 'targetBook', 'autoStyle', 'sortGroups', 'maxSheets', 'blankLabel', 'createSheet', 'backup', 'header', 'columns', 'headroomRows', 'fallbackStatic', 'sourceSheets'],
+    filter_to_sheet: ['book', 'address', 'addresses', 'where', 'targetBook', 'autoStyle', 'sortGroups', 'maxSheets', 'blankLabel', 'createSheet', 'header', 'columns', 'headroomRows', 'fallbackStatic', 'sourceSheets'],
     copy_range: ['address'],
     write_range: ['clear', 'backup'],
     read_range: ['maxCells', 'verify'],
@@ -26,7 +26,7 @@ export const EXTRA_ARGS = {
     lint_range: ['recalculate'],
     verify_text_claims: ['tolerance'],
     list_sheets: ['limit', 'minutes'],
-    manage_sheet: ['activate', 'backup'],
+    manage_sheet: ['activate'],
     manage_chart: ['source', 'path', 'filePath'],
     manage_image: ['imagePath', 'filePath', 'url', 'fit', 'lockAspect', 'targetSheet', 'linkToFile', 'saveWithDoc'],
     calculate: ['expr', 'items']

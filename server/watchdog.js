@@ -33,7 +33,7 @@ import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import net from 'node:net'
 import { existsSync, mkdirSync, openSync, closeSync, writeFileSync, writeSync, renameSync, unlinkSync } from 'node:fs'
-import { LOG_DIR, LOG_FILE, PID_FILE, SUP_PID_FILE, LOCK_FILE, STOP_FLAG, resolvePort } from './paths.js'
+import { LOG_DIR, LOG_FILE, PID_FILE, SUP_PID_FILE, LOCK_FILE, STOP_FLAG, resolvePort, resolveHost } from './paths.js'
 import { readPid, isPidAlive as pidAlive, healthOk as checkPortHealth } from './utils.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
@@ -41,6 +41,7 @@ const ROOT = join(__dirname, '..')
 const SERVER = join(__dirname, 'server.js')
 
 const PORT = resolvePort()
+const HOST = resolveHost()
 
 if (!existsSync(LOG_DIR)) mkdirSync(LOG_DIR, { recursive: true })
 
@@ -171,11 +172,12 @@ function spawnServer() {
     // 真机上验证过：把看门狗硬杀（TerminateProcess）后，它的子进程会跟着消失，
     // 日志里连一行退出记录都没有。detached 之后两者互不影响，
     // 再配合 server.js 里的 ensureGuardian 互相拉起，才叫真正的双向保险。
-    const child = spawn(process.execPath, [SERVER, '--port', String(PORT)], {
+    const child = spawn(process.execPath, [SERVER, '--port', String(PORT), '--host', HOST], {
         cwd: ROOT,
         stdio: ['ignore', out, errFd],
         windowsHide: true,
-        detached: true
+        detached: true,
+        env: { ...process.env }
     })
     child.unref()
     /*

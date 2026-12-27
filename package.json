@@ -5,6 +5,9 @@
   "license": "MIT",
   "private": true,
   "type": "module",
+  "engines": {
+    "node": ">=18.0.0"
+  },
   "scripts": {
     "start": "node server/daemon.js start && node server/register.js && node server/open-wps.js",
     "dev": "vite --port 3889",
@@ -41,6 +44,7 @@
     "test:bench": "node bench/md.mjs && node bench/trace.mjs && node bench/tools-v3.mjs && node bench/multi-book.mjs && node bench/deep-read.mjs && node bench/multi-sheet.mjs && node bench/key-dup.mjs"
   },
   "devDependencies": {
+    "typescript": "^5.9.3",
     "vite": "^5.3.1",
     "wpsjs": "2.2.3"
   },

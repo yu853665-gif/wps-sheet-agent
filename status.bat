@@ -24,6 +24,7 @@ echo ============================================================
 echo   Service Status
 echo ============================================================
 call node server\daemon.js status --port %PORT%
+set "RC=%errorlevel%"
 echo.
 echo ------------------------------------------------------------
 echo   Autostart
@@ -38,4 +39,4 @@ if errorlevel 1 echo ^(offline^)
 echo.
 echo.
 if "%NO_PAUSE%"=="0" pause
-exit /b 0
+exit /b %RC%

@@ -9,8 +9,10 @@ import {
     splitBookSheet, usedBounds, workbook
 } from './base.js'
 import {
-    addSheet, backupMetaOf, backupSourceOf, hasDynamicArrayFn, setCellFormulaSmart, withCalcOff
+    backupMetaOf, backupSourceOf, hasDynamicArrayFn, setCellFormulaSmart, withCalcOff
 } from './write.js'
+import { addSheet } from './sheet-ops.js'
+import { createRecoveryCatchTracker } from '../common.js'
 
 /** 单个检查点允许抓取的最大单元格总数，避免超大工作簿撑爆内存或本地磁盘。 */
 const CHECKPOINT_MAX_TOTAL_CELLS = 100000
@@ -867,6 +869,7 @@ export function restoreWorkbookCheckpoint(snapshot, opt = {}) {
     const cleanedBackups = []
     const extraSheetsRemaining = []
     const warnings = []
+    const catchTracker = createRecoveryCatchTracker()
     const warnSeen = new Set()
     const pushWarn = (msg) => {
         const s = String(msg || '').trim()
@@ -1095,7 +1098,7 @@ export function restoreWorkbookCheckpoint(snapshot, opt = {}) {
 
                 // 还原富样式、列宽行高、轻量数字格式、合并区与自动筛选
                 if (snap.richStyle && b) {
-                    try { applyRangeStyleSnap(ws.Range(boxAddr(b)), snap.richStyle) } catch { /* ignore */ }
+                    try { applyRangeStyleSnap(ws.Range(boxAddr(b)), snap.richStyle) } catch (eRs) { catchTracker.record(`${snap.name}.richStyle`, eRs) }
                 }
                 if (Array.isArray(snap.colWidths) || Array.isArray(snap.rowHeights)) {
                     restoreColRowSizes(ws, snap.colWidths, snap.rowHeights)
@@ -1103,13 +1106,13 @@ export function restoreWorkbookCheckpoint(snapshot, opt = {}) {
                 if (Array.isArray(snap.numFormats)) {
                     for (const item of snap.numFormats) {
                         if (!item || !item.addr || !item.fmt) continue
-                        try { ws.Range(item.addr).NumberFormat = item.fmt } catch { /* ignore */ }
+                        try { ws.Range(item.addr).NumberFormat = item.fmt } catch (eNf) { catchTracker.record(`${snap.name}.numFormat(${item.addr})`, eNf) }
                     }
                 }
                 if (Array.isArray(snap.merges)) {
                     for (const ma of snap.merges) {
                         if (!ma) continue
-                        try { ws.Range(ma).Merge() } catch { /* ignore */ }
+                        try { ws.Range(ma).Merge() } catch (eMg) { catchTracker.record(`${snap.name}.merge(${ma})`, eMg) }
                     }
                 }
                 if (snap.autoFilter) {
@@ -1180,7 +1183,8 @@ export function restoreWorkbookCheckpoint(snapshot, opt = {}) {
         repairedFormulas,
         fallbackValueFormulas,
         skippedFormulas,
-        ...(warnings.length ? { warnings } : {})
+        ...(warnings.length ? { warnings } : {}),
+        ...catchTracker.summary()
     }
 }
 

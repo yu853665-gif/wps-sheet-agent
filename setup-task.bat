@@ -29,18 +29,20 @@ set "PORT=8787"
 
 if /i "%~1"=="--remove" (
     node server\install-task.js --remove
+    set "RC=%errorlevel%"
     pause
-    exit /b 0
+    exit /b %RC%
 )
 
 if /i "%~1"=="--status" (
     node server\install-task.js --status
+    set "RC=%errorlevel%"
     echo.
     echo Health check:
     curl -s http://127.0.0.1:%PORT%/health
     echo.
     pause
-    exit /b 0
+    exit /b %RC%
 )
 
 where node >nul 2>nul
@@ -93,3 +95,4 @@ echo     setup-task.bat --status
 echo     setup-task.bat --remove
 echo.
 pause
+exit /b 0

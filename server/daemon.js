@@ -211,23 +211,25 @@ async function stop(opt = {}) {
     for (const p of [sup, child, lockPid]) {
         if (p && p !== process.pid && isAlive(p)) targets.add(p)
     }
-    for (const p of findPortPids(PORT)) {
-        if (p !== process.pid) targets.add(p)
+    const projPids = new Set(findProjectProcesses(PORT).map((proc) => proc.pid))
+    for (const pid of projPids) {
+        if (pid !== process.pid) targets.add(pid)
     }
-    for (const proc of findProjectProcesses(PORT)) {
-        if (proc.pid !== process.pid) targets.add(proc.pid)
+    // 仅终止能确认归属本项目的进程，绝不无条件杀占端口的无关进程
+    const foreignPortPids = findPortPids(PORT).filter((p) => p !== process.pid && !targets.has(p))
+    if (foreignPortPids.length && !opt.quiet) {
+        console.warn(`[daemon] Skipping unrelated process(es) listening on port ${PORT}: ${foreignPortPids.join(', ')}`)
     }
 
     for (const pid of targets) killTree(pid)
 
-    // 等待端口释放且本项目相关进程彻底退出，避免紧接着 restart 撞 EADDRINUSE
+    // 等待本项目相关进程彻底退出，避免紧接着 restart 撞 EADDRINUSE
     let remaining = []
     const deadline = Date.now() + 4500
     let retried = false
     while (Date.now() < deadline) {
-        const portLeft = findPortPids(PORT).filter((p) => p !== process.pid)
-        const projLeft = findProjectProcesses(PORT).map((x) => x.pid)
-        remaining = [...new Set([...portLeft, ...projLeft])]
+        const projLeft = findProjectProcesses(PORT).map((x) => x.pid).filter((p) => p !== process.pid)
+        remaining = [...new Set(projLeft)]
         if (remaining.length === 0) break
         if (!retried && Date.now() > deadline - 2500) {
             retried = true

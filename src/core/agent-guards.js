@@ -19,23 +19,104 @@ export function hardCut(s, max) {
 }
 
 /** 幻觉执行检测正则（供 send() 与单元测试复用）。 */
-const ACTION_ASK_RE = /(恢复|还原|回退|撤销|删除|删掉|新建|建一张|写入|修改|修复|填充|填槽|填写|排序|去重|筛选导出|导出到|美化|排版|加粗|冻结|画图|柱状图|折线图|饼图|透视表|清空|替换|转成数值|转为.*数值|插入|添加批注|加批注|开启修订|生成目录|插目录|测评|测试|实测|执行|运行|跑一下|跑一轮|跑一遍|做个|制定|制订|演练|联动|汇总|统计|核对|对比|检查|分析|继续|重跑|重测|再测|没测|啥也没)/
+const WRITE_ASK_RE = /(恢复|还原|回退|撤销|删除|删掉|新建|建一张|写入|修改|修复|填充|填槽|填写|排序|去重|筛选导出|导出到|美化|排版|加粗|冻结|画图|柱状图|折线图|饼图|透视表|清空|替换|转成数值|转为.*数值|插入|添加批注|加批注|开启修订|生成目录|插目录|测评|测试|实测|执行|运行|跑一下|跑一轮|跑一遍|做个|制定|制订|演练|联动|继续|重跑|重测|再测|没测|啥也没)/
+const ANALYSIS_ASK_RE = /(汇总|统计|核对|对比|检查|分析)/
+const ACTION_ASK_RE = new RegExp(`${WRITE_ASK_RE.source}|${ANALYSIS_ASK_RE.source}`)
 const READONLY_INTENT_RE = /(不要改|别改|不要修改|别修改|只读|仅查看|只看看|不要动表|不要动文档|别动原)/
 const CLAIM_DONE_RE = /(已完成|已恢复|已还原|已撤销|已删除|已写入|已修改|已修复|已创建|已新建|已填充|已填写|已排序|已去重|已清空|已替换|已美化|已排版|已冻结|已导出|已生成|已插入|已添加|已清理|创建成功|写入成功|实测完成|测评完成|全部通过|任务完成|原样恢复|原样还原|✅)/
 const STRONG_FAKE_CLAIM_RE = /(测评完成|实测完成|任务完成|全部通过|链路.*通过|测试痕迹已清理|本轮实际执行记录|工具真实回执|这次是真跑了|创建成功|写入成功|筛选完成|导出完成)/
 const FAKE_TOOL_NAME_RE = /\b(filter_to_sheet|write_range|manage_sheet|fill_formula|audit_range|profile_range|analyze_sheet|manage_chart|manage_image|create_pivot|restore_backup|cleanup_backups|batch|insert_text|replace_paragraph|format_paragraphs|format_thesis|insert_toc)\b/
 const FAKE_TOOL_DONE_RE = /(✅|✓|成功|完成|已通过|已创建|已写入|已删除|已清理|已恢复|已修改|已导出)/
+const CLAIM_NEGATION_RE = /(?:未|没有|没能|无法|未能|暂未|不要|无需|并未)$/
 
 /**
- * 检测模型是否「未调用有效工具却口头宣称已执行/已完成」。
+ * 收集本轮所有成功执行的工具调用（自动展开 batch 内 ok !== false 的子步骤）。
+ * @param {Array<{ name?: string, args?: object, result?: object }>} allToolCalls
+ * @returns {Array<{ name: string, args: object, result: object }>}
+ */
+function collectSucceededToolCalls(allToolCalls) {
+    const out = []
+    for (const tc of allToolCalls) {
+        if (!tc || !tc.name || isFailedResult(tc.result)) continue
+        if (tc.name === 'batch' && Array.isArray(tc.result?.results)) {
+            for (const step of tc.result.results) {
+                if (!step || typeof step !== 'object' || step.ok === false) continue
+                const sn = step.tool || step.name || ''
+                const sr = step.data !== undefined ? step.data : (step.result || {})
+                const sa = step.args || step.replay?.args || {}
+                if (sn && !isFailedResult(sr)) {
+                    out.push({ name: sn, args: sa, result: sr })
+                }
+            }
+            continue
+        }
+        out.push({ name: tc.name, args: tc.args || {}, result: tc.result || {} })
+    }
+    return out
+}
+
+const CLAIM_ALIGNMENT_RULES = [
+    {
+        id: 'chart',
+        re: /((?:已创建|已生成|已插入|已绘制|已画好?).{0,10}(?:柱状图|折线图|饼图|条形图|散点图|图表))/g,
+        matchTool: (c) => c.name === 'manage_chart' && !['list', 'inspect'].includes(String(c.args?.action || 'create').toLowerCase())
+    },
+    {
+        id: 'pivot',
+        re: /((?:已创建|已生成|已插入).{0,10}透视表)/g,
+        matchTool: (c) => c.name === 'create_pivot'
+    },
+    {
+        id: 'restore',
+        re: /((?:已恢复|已还原|已回退|原样恢复|原样还原))/g,
+        matchTool: (c) => c.name === 'restore_backup' || c.name === 'undo_doc'
+    },
+    {
+        id: 'delete_sheet',
+        re: /((?:已删除|已删掉).{0,10}工作表)/g,
+        matchTool: (c) => (c.name === 'manage_sheet' && String(c.args?.action || '').toLowerCase() === 'delete') ||
+            (c.name === 'cleanup_backups' && c.args?.dryRun === false)
+    },
+    {
+        id: 'toc',
+        re: /((?:已生成|已插入|已更新|已刷新).{0,8}目录)/g,
+        matchTool: (c) => c.name === 'insert_toc' && !['inspect', 'status'].includes(String(c.args?.action || 'insert').toLowerCase())
+    },
+    {
+        id: 'comment',
+        re: /((?:已添加|已插入|已删除).{0,8}批注)/g,
+        matchTool: (c) => c.name === 'manage_comments' && String(c.args?.action || 'list').toLowerCase() !== 'list'
+    },
+    {
+        id: 'track_changes',
+        re: /((?:已开启|已关闭|已接受|已拒绝).{0,8}修订)/g,
+        matchTool: (c) => c.name === 'track_changes' && String(c.args?.action || 'status').toLowerCase() !== 'status'
+    },
+    {
+        id: 'sort',
+        re: /((?:已完成|已按.{0,8})(?:排序|升序|降序))/g,
+        matchTool: (c) => c.name === 'sort_range'
+    },
+    {
+        id: 'dedupe',
+        re: /((?:已去重|已删除重复|去重完成))/g,
+        matchTool: (c) => c.name === 'remove_duplicates' || (c.name === 'filter_to_sheet' && Boolean(c.args?.dedupeBy))
+    }
+]
+
+/**
+ * 检测模型是否「未调用有效工具却口头宣称已执行/已完成」，或「宣称的具体操作与实际成功调用的工具不符」。
  *
- * 两种触发通道：
+ * 三条触发通道：
  *   1) 零工具强特征（不依赖 userInput 措辞）：本轮 0 次工具调用，但回复声称「测评完成/全部通过/
  *      工具真实回执/这次是真跑了」或点名具体工具名并配完成标志（防小模型少样本模仿「空气交卷」）；
- *   2) 明确动作诉求：用户要求动表/测评/恢复，而本轮无任何有效写入却宣称已完成/已恢复。
+ *   2) 宣称对象与实际成功工具对齐：即使本轮调用过其他写工具，若回复宣称「已创建柱状图/已删除工作表/
+ *      已还原/已生成目录」等具体动作但对应工具未成功执行，同样拦截；
+ *   3) 明确动作诉求：用户要求动表/测评/恢复，而本轮无任何有效写入却宣称已完成/已恢复。
+ *      注意：纯分析/检查/统计诉求（未含明确写入词）且本轮已有成功只读工具调用时，免检防误报。
  *
  * @param {object} opt
- * @returns {{ hallucinated: boolean, strong: boolean, zeroTools: boolean }}
+ * @returns {{ hallucinated: boolean, strong: boolean, zeroTools: boolean, unmatchedClaims?: string[] }}
  */
 export function detectHallucinatedExecution(opt = {}) {
     const readOnly = !!opt.readOnly
@@ -43,6 +124,7 @@ export function detectHallucinatedExecution(opt = {}) {
     const finalReply = String(opt.finalReply || '')
     const allToolCalls = Array.isArray(opt.allToolCalls) ? opt.allToolCalls : []
     const hasAnySuccessfulWrite = !!opt.hasAnySuccessfulWrite
+    const hasAnySuccessfulTool = allToolCalls.some((c) => c && !c.error)
     const zeroTools = allToolCalls.length === 0
 
     if (readOnly || !finalReply.trim() || READONLY_INTENT_RE.test(userInput)) {
@@ -54,6 +136,32 @@ export function detectHallucinatedExecution(opt = {}) {
         if (strongClaim) {
             return { hallucinated: true, strong: true, zeroTools: true }
         }
+    }
+    // 纯分析/检查/统计诉求且本轮确实成功调过只读工具 → 不再因缺少写操作误报幻觉
+    const isWriteAsk = WRITE_ASK_RE.test(userInput)
+    const isAnalysisOnly = !isWriteAsk && ANALYSIS_ASK_RE.test(userInput)
+    if (isAnalysisOnly && hasAnySuccessfulTool) {
+        return { hallucinated: false, strong: false, zeroTools }
+    }
+    // 宣称对象与实际成功调用工具逐项对齐（跳过否定语境，如「未创建图表」）
+    const succeeded = collectSucceededToolCalls(allToolCalls)
+    const unmatchedClaims = []
+    for (const rule of CLAIM_ALIGNMENT_RULES) {
+        rule.re.lastIndex = 0
+        let matchedPhrase = ''
+        let m
+        while ((m = rule.re.exec(finalReply)) !== null) {
+            const prefix = finalReply.slice(Math.max(0, m.index - 6), m.index)
+            if (CLAIM_NEGATION_RE.test(prefix)) continue
+            matchedPhrase = m[1]
+            break
+        }
+        if (matchedPhrase && !succeeded.some((c) => rule.matchTool(c))) {
+            unmatchedClaims.push(matchedPhrase)
+        }
+    }
+    if (unmatchedClaims.length) {
+        return { hallucinated: true, strong: false, zeroTools, unmatchedClaims }
     }
     if (!hasAnySuccessfulWrite && ACTION_ASK_RE.test(userInput) && CLAIM_DONE_RE.test(finalReply)) {
         return { hallucinated: true, strong: false, zeroTools }
@@ -141,11 +249,15 @@ export function summarizeToolResult(name, result) {
         bits.push(`${total} 步 / 实际执行 ${result.results.length} / ${result.ok || 0} 成功` +
             (bad.length ? ` / ${bad.length} 失败（第 ${bad[0].step} 步 ${bad[0].tool}：${String(bad[0].error || '').slice(0, 60)}）` : ''))
         if (result.transaction) {
-            const txTag = result.transaction.mode === 'full' ? '全量事务' : '事务'
-            bits.push(`${txTag}${result.transaction.rolledBack ? '已回滚' : '未回滚'}`)
-            // 格式/筛选类步骤抓不到快照，必须让用户知道「回滚也没全回来」
-            if (Array.isArray(result.transaction.uncoveredSteps) && result.transaction.uncoveredSteps.length) {
-                bits.push(`${result.transaction.uncoveredSteps.length} 步不在回滚范围`)
+            if (result.transaction.enabled === false) {
+                bits.push('未开启事务')
+            } else {
+                const txTag = result.transaction.mode === 'full' ? '全量事务' : '事务'
+                bits.push(`${txTag}${result.transaction.rolledBack ? '已回滚' : '未回滚'}`)
+                // 格式/筛选类步骤抓不到快照，必须让用户知道「回滚也没全回来」
+                if (Array.isArray(result.transaction.uncoveredSteps) && result.transaction.uncoveredSteps.length) {
+                    bits.push(`${result.transaction.uncoveredSteps.length} 步不在回滚范围`)
+                }
             }
         } else if (typeof result.rolledBack === 'boolean') {
             bits.push(result.rolledBack ? '已回滚' : (result.docUnchanged ? '文档未改动' : '未回滚'))
@@ -261,6 +373,10 @@ export function describeChange(t) {
             return `插入图片「${r.imageName || a.name || ''}」`
         }
         case 'create_pivot': return `生成透视表「${r.pivotName || r.sheet || ''}」（${r.mode || 'auto'}）`
+        case 'set_filter': return `${a.on === false ? '关闭筛选' : '设置筛选'} ${where || '当前表'}`
+        case 'spec': return `口径管理（${a.action || 'list'}${a.name ? `「${a.name}」` : ''}）`
+        case 'link_formulas': return `跨表联动公式 ${where || a.target || ''}`.trim()
+        case 'word_bridge': return `跨应用联动 Word（${a.action || 'status'}）`
         case 'insert_text': return `插入 ${n(r.paragraphsAdded)} 段正文${fmtDocDelta(r.docDelta)}`
         case 'replace_paragraph': return `改写第 ${n(a.index || r.index)} 段${fmtDocDelta(r.docDelta)}`
         case 'replace_range': return `范围替换 [${n(a.start ?? r.startPos)}-${n(a.end ?? r.endPos)}]`
@@ -352,20 +468,6 @@ export function isFailedResult(r) {
     if (typeof r.failed === 'number' && typeof r.ok === 'number') return r.failed > 0 && r.ok === 0
     return false
 }
-
-/** 有副作用、值得写进「已完成」的工具。读类不在其中 —— 读一百次也不算进展。 */
-export const CHANGE_TOOLS = new Set([
-    'write_range', 'set_formula', 'fill_formula', 'fill_series', 'paste_values',
-    'format_range', 'sort_range', 'remove_duplicates', 'insert_delete',
-    'filter_to_sheet', 'replace_cells', 'copy_range', 'merge_cells', 'manage_sheet',
-    'manage_chart', 'create_pivot',
-    'insert_text', 'replace_paragraph', 'replace_range', 'replace_doc_text', 'delete_paragraphs',
-    'insert_heading', 'smart_fill_field', 'manage_lists', 'insert_word_table', 'manage_word_table',
-    'manage_doc', 'manage_bookmarks', 'insert_image', 'manage_hyperlinks', 'manage_notes', 'manage_captions',
-    'format_paragraphs', 'format_text_range', 'copy_format', 'apply_doc_preset', 'format_thesis',
-    'set_page_setup', 'manage_header_footer', 'insert_break', 'insert_toc',
-    'proofread_doc', 'track_changes', 'manage_comments', 'undo_doc'
-])
 
 /**
  * 约束类措辞：这些句子决定「不能做什么」，比背景描述重要得多。
@@ -662,10 +764,14 @@ export function buildTurnFactSummary(toolCalls, opt = {}) {
         const r = tc.result && typeof tc.result === 'object' ? tc.result : {}
         if (tc.name === 'batch' && Array.isArray(r.results)) {
             if (r.transaction) {
-                if (r.transaction.rolledBack) {
-                    pushWarn(`batch ${r.transaction.mode === 'full' ? '全量' : ''}事务已回滚`)
+                if (r.transaction.enabled === false) {
+                    // 非事务批量：不视作回滚告警
+                } else {
+                    if (r.transaction.rolledBack) {
+                        pushWarn(`batch ${r.transaction.mode === 'full' ? '全量' : ''}事务已回滚`)
+                    }
+                    if (r.transaction.uncoveredNote) pushWarn(r.transaction.uncoveredNote)
                 }
-                if (r.transaction.uncoveredNote) pushWarn(r.transaction.uncoveredNote)
             } else if (r.rolledBack) {
                 pushWarn('batch 失败，前序改动已回滚')
             }

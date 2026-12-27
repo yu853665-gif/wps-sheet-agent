@@ -12,6 +12,7 @@ import {
     readAllParagraphs, readParaFormat, readTableChars, recordBaseline, resolveTargetList, setParagraphBodyText,
     tryBulkParagraphTexts, writeHeaderFooterSegments
 } from './base.js'
+import { createRecoveryCatchTracker } from '../common.js'
 
 const MAX_UNDO_BYTES = 16 * 1024 * 1024
 
@@ -787,6 +788,7 @@ export function restoreDocCheckpoint(cp, opt = {}) {
         })
     }
     const warnings = []
+    const catchTracker = createRecoveryCatchTracker()
     const curParas = readAllParagraphs(doc)
     const sameParagraphs = paragraphsEqual(curParas, cp.items)
     let fullTextRewrite = false
@@ -821,13 +823,13 @@ export function restoreDocCheckpoint(cp, opt = {}) {
                 const p = doc.Paragraphs.Item(i + 1)
                 if (!p) continue
                 if ((cur.text || '') !== (it.text || '')) {
-                    try { setParagraphBodyText(doc, p, it.text || '') } catch { /* ignore */ }
+                    try { setParagraphBodyText(doc, p, it.text || '') } catch (ePt) { catchTracker.record(`setParaText(P${i + 1})`, ePt) }
                 }
                 if ((cur.level || 0) !== (it.level || 0) || (cur.style || '') !== (it.style || '')) {
                     try {
                         if (it.level > 0) applyParagraphStyle(doc, p, it.style, it.level)
                         else if (it.style) p.Style = it.style
-                    } catch { /* ignore */ }
+                    } catch (ePs) { catchTracker.record(`setParaStyle(P${i + 1})`, ePs) }
                 }
             }
         } else {
@@ -1113,7 +1115,8 @@ export function restoreDocCheckpoint(cp, opt = {}) {
             hyperlinks: restoredHls,
             tables: restoredTables
         },
-        ...(warnings.length ? { warnings } : {})
+        ...(warnings.length ? { warnings } : {}),
+        ...catchTracker.summary()
     }
 }
 

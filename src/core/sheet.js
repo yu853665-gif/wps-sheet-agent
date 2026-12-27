@@ -10,14 +10,20 @@ import {
     app, attachBook, autoAddress, bookLabel, booksHavingSheet, cellRef, colToNum, manageWorkbook, normAddr, numToCol, parseTarget, range, rangeBounds, sameBookName, sheet, sheetName, sheetNames, sheetOrCreate, splitBookSheet, usedBounds, workbook
 } from './sheet/base.js'
 import {
-    context, filterState, find, groupSummary, lastColumn, lastRow, profile, read, readFormat, selection, selectionSnapshot, sheetSnapshot, workbookInfo
+    context, filterState, find, lastColumn, lastRow, read, selection, selectionSnapshot, sheetSnapshot, workbookInfo
 } from './sheet/read.js'
+import {
+    groupSummary, profile, readFormat
+} from './sheet/profile.js'
 import {
     traceFormula
 } from './sheet/formula.js'
 import {
-    addSheet, autoFit, captureCells, cleanupBackups, clear, copyRange, deleteSheet, fillFormula, fillSeries, format, freezePanes, manageSheet, merge, pasteValues, recalculate, renameSheet, replace, restoreBackup, restoreCells, shiftRows, snapshotRange, sortRange, write
+    autoFit, captureCells, cleanupBackups, clear, fillFormula, fillSeries, format, freezePanes, merge, pasteValues, recalculate, restoreBackup, restoreCells, snapshotRange, write
 } from './sheet/write.js'
+import {
+    addSheet, copyRange, deleteSheet, manageSheet, renameSheet, replace, shiftRows, sortRange
+} from './sheet/sheet-ops.js'
 import {
     auditRange, lintRange, recheck, reconcile, verifyTextClaims
 } from './sheet/audit.js'
@@ -58,7 +64,16 @@ const sheetApi = {
     listImages, insertImage, updateImage, deleteImage, exportRangeImage, manageImage
 }
 
-// 面板与加载项共用同一个实例：页面上直接 window.sheetApi 调试
-if (typeof window !== 'undefined') window.sheetApi = sheetApi
+// 默认仅挂载受限只读调试句柄；仅显式设置 window.__WPS_AGENT_DEBUG__ = true 时暴露完整实例
+if (typeof window !== 'undefined') {
+    window.sheetApi = window.__WPS_AGENT_DEBUG__ === true
+        ? sheetApi
+        : Object.freeze({
+            context: () => sheetApi.context(),
+            listSheets: () => sheetApi.listSheets(),
+            read: (a, o) => sheetApi.read(a, o),
+            selection: () => sheetApi.selection()
+        })
+}
 
 export default sheetApi

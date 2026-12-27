@@ -58,7 +58,8 @@ export class BridgeClient {
 
         let url = this.url
         const qs = []
-        if (this.token) qs.push(`token=${encodeURIComponent(this.token)}`)
+        const tok = this.token || (typeof window !== 'undefined' ? window.__WPS_AGENT_TOKEN__ : '') || ''
+        if (tok) qs.push(`token=${encodeURIComponent(tok)}`)
         if (this.appType) qs.push(`appType=${encodeURIComponent(this.appType)}`)
         if (qs.length) {
             const sep = url.includes('?') ? '&' : '?'
@@ -71,7 +72,7 @@ export class BridgeClient {
          */
         try {
             globalThis.__SHEET_AGENT_HTTP = url.replace(/^ws/, 'http').replace(/\/bridge.*$/, '')
-            globalThis.__SHEET_AGENT_TOKEN = this.token || ''
+            globalThis.__SHEET_AGENT_TOKEN = tok
         } catch { /* 非浏览器环境忽略 */ }
 
         try {

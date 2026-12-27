@@ -73,9 +73,9 @@ async function get(path) {
  * 而搬代码本来就不该改变行为契约。
  */
 const SHEET_PARTS = [
-    'src/core/sheet.js', 'src/core/sheet/base.js', 'src/core/sheet/read.js',
+    'src/core/sheet.js', 'src/core/sheet/base.js', 'src/core/sheet/read.js', 'src/core/sheet/profile.js',
     'src/core/sheet/backup.js', 'src/core/sheet/format.js',
-    'src/core/sheet/write.js', 'src/core/sheet/formula.js',
+    'src/core/sheet/write.js', 'src/core/sheet/sheet-ops.js', 'src/core/sheet/formula.js',
     'src/core/sheet/audit.js', 'src/core/sheet/transform.js',
     'src/core/sheet/analyze.js', 'src/core/sheet/checkpoint.js',
     'src/core/sheet/visual.js', 'src/core/sheet/link.js'
@@ -91,7 +91,7 @@ const AGENT_PARTS = [
     'src/core/agent.js', 'src/core/agent-guards.js', 'src/core/agent-compaction.js'
 ]
 const TOOLS_PARTS = [
-    'src/core/tools.js', 'src/core/tool-schemas.js', 'src/core/batch-tx.js', 'src/core/tool-normalize.js'
+    'src/core/tools.js', 'src/core/tool-schemas.js', 'src/core/tool-registry.js', 'src/core/batch-tx.js', 'src/core/tool-normalize.js', 'src/core/common.js'
 ]
 async function readUiSrc() {
     const out = []
@@ -141,15 +141,15 @@ const SYNC_FILES = [
     'src/ui/fact-card.js', 'src/ui/run-progress.js', 'src/ui/turn-rewind.js', 'src/ui/slash-menu.js',
     'src/ui/taskpane.css', 'src/ui/taskpane.html',
     'src/core/agent.js', 'src/core/agent-guards.js', 'src/core/agent-compaction.js',
-    'src/core/sheet.js', 'src/core/tools.js', 'src/core/tool-schemas.js', 'src/core/batch-tx.js', 'src/core/tool-normalize.js',
+    'src/core/sheet.js', 'src/core/tools.js', 'src/core/tool-schemas.js', 'src/core/tool-registry.js', 'src/core/batch-tx.js', 'src/core/tool-normalize.js', 'src/core/common.js',
     'src/core/checkpoints.js', 'src/core/http-client.js',
-    'src/core/sheet/base.js', 'src/core/sheet/read.js',
+    'src/core/sheet/base.js', 'src/core/sheet/read.js', 'src/core/sheet/profile.js',
     'src/core/sheet/backup.js', 'src/core/sheet/format.js',
-    'src/core/sheet/write.js', 'src/core/sheet/formula.js',
+    'src/core/sheet/write.js', 'src/core/sheet/sheet-ops.js', 'src/core/sheet/formula.js',
     'src/core/sheet/audit.js', 'src/core/sheet/transform.js',
     'src/core/sheet/analyze.js', 'src/core/sheet/checkpoint.js',
     'src/core/sheet/visual.js', 'src/core/sheet/link.js',
-    'src/core/word.js', 'src/core/word-tools.js',
+    'src/core/word.js', 'src/core/word-tools.js', 'src/core/word-tool-schemas.js',
     'src/core/llm.js', 'src/core/bridge.js', 'src/core/budget.js',
     'src/functions.js'
 ]
@@ -171,11 +171,11 @@ const REQUIRED = [
     '/src/ui/metrics-ui.js', '/src/ui/settings-modal.js', '/src/ui/session-modal.js', '/src/ui/archive-modal.js',
     '/src/ui/welcome-view.js', '/src/ui/selection-bar.js', '/src/ui/doc-status.js',
     '/src/ui/fact-card.js', '/src/ui/run-progress.js', '/src/ui/turn-rewind.js', '/src/ui/slash-menu.js',
-    '/src/core/sheet.js', '/src/core/sheet/backup.js', '/src/core/sheet/format.js', '/src/core/sheet/audit.js', '/src/core/sheet/transform.js', '/src/core/sheet/analyze.js',
-    '/src/core/sheet/checkpoint.js', '/src/core/sheet/visual.js', '/src/core/sheet/link.js', '/src/core/checkpoints.js', '/src/core/http-client.js',
-    '/src/core/word.js', '/src/core/word-tools.js',
+    '/src/core/sheet.js', '/src/core/sheet/profile.js', '/src/core/sheet/sheet-ops.js', '/src/core/sheet/backup.js', '/src/core/sheet/format.js', '/src/core/sheet/audit.js', '/src/core/sheet/transform.js', '/src/core/sheet/analyze.js',
+    '/src/core/sheet/checkpoint.js', '/src/core/sheet/visual.js', '/src/core/sheet/link.js', '/src/core/checkpoints.js', '/src/core/http-client.js', '/src/core/common.js',
+    '/src/core/word.js', '/src/core/word-tools.js', '/src/core/word-tool-schemas.js',
     '/src/core/agent.js', '/src/core/agent-guards.js', '/src/core/agent-compaction.js', '/src/core/budget.js', '/src/core/skills.js',
-    '/src/core/tools.js', '/src/core/tool-schemas.js', '/src/core/batch-tx.js', '/src/core/tool-normalize.js', '/src/core/llm.js', '/src/core/bridge.js', '/src/core/config.js',
+    '/src/core/tools.js', '/src/core/tool-schemas.js', '/src/core/tool-registry.js', '/src/core/batch-tx.js', '/src/core/tool-normalize.js', '/src/core/llm.js', '/src/core/bridge.js', '/src/core/config.js',
     '/images/agent.svg', '/images/formula.svg', '/images/api.svg'
 ]
 for (const p of REQUIRED) {
@@ -834,7 +834,7 @@ console.log('\n[15b] 多表批处理契约')
      * 还建议用 =COUNTA(A3:A37) 让汇总「不再过期」—— 把错数固化成公式。
      * 工具必须自己把三个数并排给出来，并说清该用哪个。
      */
-    const readSrc = (await get('/src/core/sheet/read.js')).text
+    const readSrc = (await get('/src/core/sheet/read.js')).text + '\n' + (await get('/src/core/sheet/profile.js')).text
     ck('主键重复：三件套一起导出',
         /export function keyDupInfo/.test(readSrc) && /export function keyDupNote/.test(readSrc) &&
         /export function looksLikeKey/.test(readSrc))
@@ -915,7 +915,10 @@ console.log('\n[15b] 多表批处理契约')
         (await get('/src/core/word.js')).text,
         ...(await Promise.all(wordSubdir.map(async (f) => (await get(`/src/core/word/${f}`)).text)))
     ].join('\n')
-    const wordToolsSrc = (await get('/src/core/word-tools.js')).text
+    const wordToolsSrc = [
+        (await get('/src/core/word-tools.js')).text,
+        (await get('/src/core/word-tool-schemas.js')).text
+    ].join('\n')
     const regSrc = await readFile(join(__dirname, 'register.js'), 'utf8')
     ck('register.js 同时支持表格(et)与文字(wps)双宿主注册',
         (/type="et"/.test(regSrc) || /PLUGIN_TYPE\s*=\s*'et'/.test(regSrc)) && /type="wps"/.test(regSrc) && /WpsWordAgent/.test(regSrc))

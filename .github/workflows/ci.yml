@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node-version: [20]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Lint & TypeScript checkJs
+        run: npm run lint
+
+      - name: Build addon bundle
+        run: npm run build
+
+      - name: Core tests (selftest + e2e + verify + ui-timeline)
+        run: npm test
+
+      - name: Word real-sim tests
+        run: npm run test:word
+
+      - name: Offline dual-host smoke test
+        run: npm run test:smoke:mock
+
+      - name: Benchmark regressions
+        run: npm run test:bench

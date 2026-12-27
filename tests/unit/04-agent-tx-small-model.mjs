@@ -491,7 +491,7 @@ console.log('\n[29] 小模型友好度：推理识别、参数宽容归一化与
         check('幻觉执行拦截：0 工具调用声称已恢复时自动重试并真正调用 restore_backup',
             resHall.toolCalls.some((c) => c.name === 'restore_backup' && !c.result?.error) &&
             s29.workbookInfo().sheets.includes('临时草稿') &&
-            notices29.some((n) => /未调用任何工具却声称已完成/.test(n)),
+            notices29.some((n) => /未调用任何工具却声称/.test(n)),
             JSON.stringify({ calls: resHall.toolCalls.map((c) => c.name), notices: notices29 }))
     } finally {
         Object.assign(globalThis, { fetch: prevFetch29 })

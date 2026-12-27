@@ -44,20 +44,23 @@ goto do_start
 
 :do_stop
 call "%~dp0stop.bat" --no-pause
+set "RC=%errorlevel%"
 pause
-exit /b %errorlevel%
+exit /b %RC%
 
 
 :do_restart
 call "%~dp0restart.bat" --no-pause
+set "RC=%errorlevel%"
 pause
-exit /b %errorlevel%
+exit /b %RC%
 
 
 :do_status
 call "%~dp0status.bat" --no-pause
+set "RC=%errorlevel%"
 pause
-exit /b %errorlevel%
+exit /b %RC%
 
 
 :do_doctor
@@ -67,10 +70,11 @@ if errorlevel 1 (
     pause
     exit /b 1
 )
-call node doctor.js
+call node scripts\doctor.js
+set "RC=%errorlevel%"
 echo.
 pause
-exit /b %errorlevel%
+exit /b %RC%
 
 
 REM ============================================================
@@ -98,9 +102,13 @@ if "%REBUILD%"=="0" if exist "dist\index.html" (
 )
 if not exist "node_modules" (
     echo       installing dependencies ...
-    call npm install
+    if exist "package-lock.json" (
+        call npm ci
+    ) else (
+        call npm install
+    )
     if errorlevel 1 (
-        echo [ERROR] npm install failed.
+        echo [ERROR] Dependency installation failed.
         pause
         exit /b 1
     )
@@ -150,6 +158,9 @@ REM ---------- 4. register ----------
 echo.
 echo [4/5] Updating WPS registration ...
 call node server\register.js --port %PORT%
+if errorlevel 1 (
+    echo [WARN] WPS registration returned non-zero status.
+)
 
 REM ---------- 5. open WPS (skip if already running unless --open-wps) ----------
 echo.

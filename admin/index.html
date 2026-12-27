@@ -217,6 +217,22 @@
     }
     .client-chip.et { border-color: #cfe8d8; background: #f2fbf5; color: var(--ok); }
     .client-chip.wps { border-color: #c8dcf8; background: #f0f6ff; color: #1d4ed8; }
+    .auth-bar {
+        display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+        padding: 10px 22px; background: #fff8eb; border-bottom: 1px solid #f2e3c3;
+        font-size: 12.5px; color: var(--warn);
+    }
+    .auth-bar[hidden] { display: none; }
+    .auth-bar input {
+        flex: 1; min-width: 220px; max-width: 420px;
+        border: 1px solid #d0d7de; border-radius: 6px; padding: 4px 9px;
+        font: 12px ui-monospace, Consolas, monospace; background: #fff; color: var(--ink);
+    }
+    button.tok-btn {
+        font-size: 11.5px; border: 1px solid var(--line); border-radius: 999px;
+        padding: 3px 10px; background: #fff; color: var(--muted); cursor: pointer;
+    }
+    button.tok-btn:hover { color: var(--ink); border-color: #d0d7de; }
 </style>
 </head>
 <body>
@@ -229,7 +245,15 @@
     <div class="pills" id="pills">
         <span class="pill">连接中…</span>
     </div>
+    <button class="tok-btn" id="btnToggleToken" type="button" title="设置或更新 Bearer Token">Token</button>
 </header>
+
+<div class="auth-bar" id="authBar" hidden>
+    <span id="authMsg">请填入 Bearer Token，可在 <code>%APPDATA%\kingsoft\wps\jsaddons\agent-token</code> 查看</span>
+    <input id="authInput" type="password" placeholder="粘贴 Bearer Token" autocomplete="off" />
+    <button class="act primary" id="btnSaveToken" type="button">保存并重试</button>
+    <button class="act" id="btnClearToken" type="button">清除</button>
+</div>
 
 <!-- 状态通栏：不管窗口多窄，第一屏就能看到服务和加载项是否正常 -->
 <div class="topband">
@@ -346,19 +370,52 @@ const esc = (s) => String(s == null ? '' : s)
     .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;').replace(/'/g, '&#39;')
 
+const ADMIN_TOKEN_KEY = 'wps_agent_admin_token'
+
+// 支持通过 #token=... 传入令牌，写入 sessionStorage 后立即抹除地址栏 hash
+try {
+    const mHash = /^#token=([^&]+)/.exec(String(location.hash || ''))
+    if (mHash && mHash[1]) {
+        sessionStorage.setItem(ADMIN_TOKEN_KEY, decodeURIComponent(mHash[1]))
+        history.replaceState(null, '', location.pathname + location.search)
+    }
+} catch { /* ignore */ }
+
+function getAdminToken() {
+    try {
+        const stored = sessionStorage.getItem(ADMIN_TOKEN_KEY)
+        if (stored) return stored.trim()
+    } catch { /* ignore */ }
+    return String(window.__WPS_AGENT_TOKEN__ || '').trim()
+}
+
+function showAuthBar(msg) {
+    const bar = $('authBar')
+    if (!bar) return
+    bar.hidden = false
+    if (msg && $('authMsg')) $('authMsg').textContent = msg
+}
+
 async function api(path, body) {
+    const headers = {}
+    const tok = getAdminToken()
+    if (tok) headers.Authorization = `Bearer ${tok}`
     const opt = body === undefined
-        ? { cache: 'no-store' }
+        ? { headers, cache: 'no-store' }
         : {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: { ...headers, 'Content-Type': 'application/json' },
             body: JSON.stringify(body),
             cache: 'no-store'
         }
     const res = await fetch(path, opt)
+    if (res.status === 401) {
+        showAuthBar('鉴权失败（401）：请填入正确的 Bearer Token（见 %APPDATA%\\kingsoft\\wps\\jsaddons\\agent-token）')
+    }
     const text = await res.text()
     let data
     try { data = JSON.parse(text) } catch { data = { ok: false, error: text.slice(0, 400) } }
+    if (!res.ok && data && data.ok !== false) data.ok = false
     return data
 }
 
@@ -724,22 +781,54 @@ for (const box of [$('actionsEt'), $('actionsWps')]) {
     })
 }
 
-;(async () => {
+async function loadFeatures() {
     try {
         const feats = await api('/api/features')
+        if (feats && feats.ok === false) {
+            $('tools').innerHTML = `<p class="hint">功能目录读取失败：${esc(feats.error || '未授权')}</p>`
+            return
+        }
         renderTools(feats)
         renderRest(feats)
     } catch (e) {
         $('tools').innerHTML = `<p class="hint">功能目录读取失败：${esc(e.message)}</p>`
     }
+}
+
+async function refreshOps() {
+    try { renderOps(await api('/api/ops?lines=60')) } catch { /* 服务重启中 */ }
+}
+
+$('btnToggleToken').addEventListener('click', () => {
+    const bar = $('authBar')
+    bar.hidden = !bar.hidden
+    if (!bar.hidden) $('authInput').focus()
+})
+
+$('btnSaveToken').addEventListener('click', async () => {
+    const v = String($('authInput').value || '').trim()
+    try {
+        if (v) sessionStorage.setItem(ADMIN_TOKEN_KEY, v)
+        else sessionStorage.removeItem(ADMIN_TOKEN_KEY)
+    } catch { /* ignore */ }
+    $('authBar').hidden = true
+    await loadFeatures()
+    await refreshStatus()
+    await refreshOps()
+})
+
+$('btnClearToken').addEventListener('click', () => {
+    try { sessionStorage.removeItem(ADMIN_TOKEN_KEY) } catch { /* ignore */ }
+    $('authInput').value = ''
+})
+
+;(async () => {
+    await loadFeatures()
     refreshStatus()
     setInterval(refreshStatus, 5000)
 
-    const tick = async () => {
-        try { renderOps(await api('/api/ops?lines=60')) } catch { /* 服务重启中 */ }
-    }
-    tick()
-    setInterval(tick, 3000)
+    refreshOps()
+    setInterval(refreshOps, 3000)
 })()
 </script>
 </body>

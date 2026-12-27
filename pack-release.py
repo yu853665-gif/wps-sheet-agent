@@ -19,10 +19,11 @@ ROOT = Path(__file__).resolve().parent
 NAME = "wps-sheet-agent"
 
 BASE_EXCLUDE_DIRS = {"node_modules", ".pre-slim", "backup", ".git", "release", "__pycache__", "sessions", "checkpoints"}
-DEV_EXCLUDE_DIRS = {"tests", "bench", "scripts", "types", ".vscode", ".idea"}
+DEV_EXCLUDE_DIRS = {"tests", "bench", "types", ".vscode", ".idea"}
 DEV_ROOT_FILES = {"pack-release.py"}
 DEV_REL_FILES = {
-    "server/selftest.js", "server/verify.js", "server/fakewps.js"
+    "server/selftest.js", "server/verify.js", "server/fakewps.js",
+    "scripts/lint.mjs", "scripts/typecheck.mjs"
 }
 EXCLUDE_GLOBS = ("*.pyc", ".DS_Store", "Thumbs.db")
 EXCLUDE_PATHS = {"tests/runs/raw"}

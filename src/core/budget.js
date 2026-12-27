@@ -29,9 +29,9 @@ export const SOFT_RATIO = 0.8
 export const COMPACT_RATIO = 0.58
 
 /**
- * token 估算（BPE 校准版）。
- * 中文按 ~1.0 token/字，JSON 结构符号与数字按 ~0.34 token/字符（防止大表 JSON 被低估），
- * 其余 ASCII 按 ~0.25 token/字符。
+ * token 估算（BPE 校准版，按 Unicode 码点遍历）。
+ * CJK 统一表意文字（含 Ext A/B–G/兼容）、假名、韩文及全角/中文标点按 ~1.0 token/字，
+ * JSON 结构符号与数字按 ~0.34 token/字符（防止大表 JSON 被低估），其余 ASCII 按 ~0.25 token/字符。
  */
 export function estimateTokens(text) {
     if (text == null) return 0
@@ -41,19 +41,26 @@ export function estimateTokens(text) {
     let dense = 0
     let other = 0
     for (let i = 0; i < s.length; i++) {
-        const code = s.charCodeAt(i)
-        // CJK 统一表意文字、全角标点、中文标点
+        const cp = s.codePointAt(i)
+        if (cp > 0xffff) i++
         if (
-            (code >= 0x4e00 && code <= 0x9fff) ||
-            (code >= 0x3400 && code <= 0x4dbf) ||
-            (code >= 0x3000 && code <= 0x303f) ||
-            (code >= 0xff00 && code <= 0xffef)
+            (cp >= 0x4e00 && cp <= 0x9fff) ||   // CJK 统一表意文字
+            (cp >= 0x3400 && cp <= 0x4dbf) ||   // CJK 扩展 A
+            (cp >= 0x20000 && cp <= 0x323af) || // CJK 扩展 B–G
+            (cp >= 0xf900 && cp <= 0xfaff) ||   // CJK 兼容表意文字
+            (cp >= 0x3000 && cp <= 0x303f) ||   // CJK 标点
+            (cp >= 0xff00 && cp <= 0xffef) ||   // 全角字符
+            (cp >= 0x3040 && cp <= 0x30ff) ||   // 日文平假名 + 片假名
+            (cp >= 0x31f0 && cp <= 0x31ff) ||   // 片假名音标扩展
+            (cp >= 0xac00 && cp <= 0xd7af) ||   // 韩文音节
+            (cp >= 0x1100 && cp <= 0x11ff) ||   // 韩文字母
+            (cp >= 0x3130 && cp <= 0x318f)      // 韩文兼容字母
         ) {
             cjk++
         } else if (
-            (code >= 48 && code <= 57) || // 0-9
-            code === 34 || code === 44 || code === 58 || // " , :
-            code === 91 || code === 93 || code === 123 || code === 125 // [ ] { }
+            (cp >= 48 && cp <= 57) || // 0-9
+            cp === 34 || cp === 44 || cp === 58 || // " , :
+            cp === 91 || cp === 93 || cp === 123 || cp === 125 // [ ] { }
         ) {
             dense++
         } else {
@@ -319,12 +326,17 @@ export class ContextBudget {
         return messages
     }
 
-    /** 清空历史（保留常驻部分；临时占用一并清掉，别把上一轮的账留着）。 */
-    reset() {
-        this.history = []
+    /** 重置 tokenizer 估算校准系数（切换模型后避免沿用旧模型倍率）。 */
+    resetCalibration() {
         this.tokenScale = 1
         this._calibrated = false
         this.lastActualInputTokens = 0
+    }
+
+    /** 清空历史（保留常驻部分；临时占用一并清掉，别把上一轮的账留着）。 */
+    reset() {
+        this.history = []
+        this.resetCalibration()
         this.peakTokens = 0
         for (const [name, p] of this.parts) {
             if (p.transient) this.parts.delete(name)
@@ -370,6 +382,7 @@ export function truncateToolResult(value, opt = {}) {
         return `${head}\n…[结果已裁剪，原长度 ${value.length} 字符]…\n${tail}`
     }
 
+    if (value === undefined) return 'null'
     const full = safeStringify(value)
     if (full.length <= maxChars) return full
 
@@ -377,17 +390,22 @@ export function truncateToolResult(value, opt = {}) {
     const text = safeStringify(shrunk)
     if (text.length <= maxChars) return text
 
-    // 极端情况（单个超长字符串字段）才退回按字符切
-    const head = text.slice(0, Math.floor(maxChars * 0.7))
-    return `${head}\n…[结果已裁剪，原长度 ${text.length} 字符]…`
+    // 极端情况（单个超长字符串字段）也返回合法 JSON，避免把半截 JSON 喂给模型
+    const previewLen = Math.max(80, maxChars - 120)
+    return JSON.stringify({
+        truncated: true,
+        originalLength: text.length,
+        preview: text.slice(0, previewLen)
+    })
 }
 
-/** JSON.stringify 的安全版本：循环引用或不可序列化时给可读文本。 */
+/** JSON.stringify 的安全版本：循环引用或 undefined 时给合法字符串。 */
 function safeStringify(v) {
     try {
-        return JSON.stringify(v)
+        const s = JSON.stringify(v)
+        return s === undefined ? 'null' : s
     } catch {
-        return String(v)
+        return JSON.stringify({ value: String(v) })
     }
 }
 

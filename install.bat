@@ -41,9 +41,13 @@ if not errorlevel 1 (
 REM ---------- 2. install deps ----------
 if not exist "node_modules\" (
     echo [1/4] Installing dependencies ...
-    call npm install --registry=https://registry.npmmirror.com
+    if exist "package-lock.json" (
+        call npm ci --registry=https://registry.npmmirror.com
+    ) else (
+        call npm install --registry=https://registry.npmmirror.com
+    )
     if errorlevel 1 (
-        echo [ERROR] npm install failed. Check your network.
+        echo [ERROR] Dependency installation failed. Check your network.
         pause
         exit /b 1
     )
@@ -90,3 +94,4 @@ echo.
 echo   To uninstall: node server/register.js --uninstall
 echo.
 pause
+exit /b 0
