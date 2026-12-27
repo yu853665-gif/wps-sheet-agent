@@ -74,7 +74,7 @@ X-Agent-Token: <token>
   "ok": true,
   "service": "wps-sheet-agent",
   "clients": 1,
-  "version": "1.0.1"
+  "version": "1.0.2"
 }
 ```
 
@@ -94,7 +94,7 @@ X-Agent-Token: <token>
       "sheets": ["Sheet1", "汇总"]
     }
   ],
-  "version": "1.0.1"
+  "version": "1.0.2"
 }
 ```
 

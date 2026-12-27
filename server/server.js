@@ -835,7 +835,7 @@ const ROUTES = {
                 ok: true,
                 service: 'wps-sheet-agent',
                 clients: clients.size,
-                version: '1.0.1'
+                version: '1.0.2'
             }
         }
         const wd = readWatchdogStatus()
@@ -853,7 +853,7 @@ const ROUTES = {
             wpsConnected: clientsFor('wps').length,
             clientStates: [...clientState.values()],
             checkpoints: checkpoints.list().counts,
-            version: '1.0.1'
+            version: '1.0.2'
         }
     },
 
